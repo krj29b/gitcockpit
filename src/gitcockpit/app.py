@@ -1,0 +1,603 @@
+"""Main Textual application."""
+
+import asyncio
+import json
+from typing import Dict, List, Optional
+
+from rich.syntax import Syntax
+from rich.text import Text
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.widgets import (
+    Button,
+    DataTable,
+    DirectoryTree,
+    Footer,
+    Header,
+    Input,
+    RichLog,
+    Static,
+    TabbedContent,
+    TabPane,
+)
+
+from .git import AsyncGitHelper
+from .issues import LocalIssueStore
+from .modals import CommitModal, ConfirmDeleteBranchModal, NewBranchModal, NewIssueModal
+
+MAX_PREVIEW_LINES = 800
+
+
+class GitRepoBrowserApp(App):
+    TITLE = "Git Repository Browser"
+    CSS = """
+    Screen {
+        layout: vertical;
+    }
+    #top-bar {
+        height: 1;
+        background: $primary-darken-2;
+        color: $text;
+        padding: 0 1;
+    }
+    #main-split {
+        height: 1fr;
+    }
+    #left-pane {
+        width: 45%;
+        border-right: solid $primary;
+    }
+    #right-pane {
+        width: 55%;
+        padding: 0 1;
+    }
+    #search-input {
+        display: none;
+        margin: 0 1;
+        border: tall $accent;
+    }
+    #search-input.visible {
+        display: block;
+    }
+    DataTable, DirectoryTree {
+        height: 1fr;
+    }
+    #detail-view {
+        height: 1fr;
+        border: solid $surface-lighten-1;
+        background: $surface;
+        padding: 0 1;
+    }
+    .toolbar {
+        height: 3;
+        padding: 0 1;
+        align: left middle;
+        background: $surface-darken-1;
+    }
+    .toolbar Button {
+        margin-right: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("/", "focus_search", "Search"),
+        Binding("escape", "clear_search", "Clear Search", show=False),
+        Binding("r", "refresh_all", "Refresh"),
+        Binding("b", "new_branch", "New Branch"),
+        Binding("d", "delete_branch", "Delete Branch"),
+        Binding("p", "git_pull", "Pull"),
+        Binding("P", "git_push", "Push"),
+        Binding("space", "toggle_stage", "Stage/Unstage"),
+        Binding("C", "open_commit", "Commit"),
+        Binding("i", "toggle_issues", "Toggle Issues"),
+        Binding("n", "new_issue", "New Issue"),
+        Binding("c", "toggle_issue_state", "Close/Reopen Issue"),
+    ]
+
+    def __init__(self, repo_path: str = ".", enable_issues: bool = True, commit_limit: int = 100):
+        super().__init__()
+        self.git = AsyncGitHelper(repo_path)
+        self.issue_store = LocalIssueStore(repo_path)
+        self.issues_enabled = enable_issues
+        self.commit_limit = commit_limit
+
+        self.search_query: str = ""
+        self.commits_cache: List[Dict[str, str]] = []
+        self.branches_cache: List[Dict[str, str]] = []
+        self.current_branch: str = ""
+        self.selected_branch: Optional[str] = None
+        self.status_map: Dict[str, str] = {}
+        self.selected_status_path: Optional[str] = None
+        self.gh_issues: List[Dict] = []
+        self.issues_cache: List[Dict] = []
+        self.selected_issue_id: Optional[int] = None
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        yield Static("Loading repository...", id="top-bar")
+        with Horizontal(id="main-split"):
+            with Vertical(id="left-pane"):
+                yield Input(
+                    placeholder="Filter commits, branches, issues... (Enter: apply, Esc: clear)",
+                    id="search-input",
+                )
+                with TabbedContent(id="tabs"):
+                    with TabPane("Commits", id="tab-commits"):
+                        yield DataTable(id="commits-table", cursor_type="row")
+                    with TabPane("Status", id="tab-status"):
+                        with Horizontal(classes="toolbar"):
+                            yield Button("Stage / Unstage (Space)", id="btn-stage")
+                            yield Button("Commit (Shift+C)", id="btn-commit", variant="primary")
+                        yield DataTable(id="status-table", cursor_type="row")
+                    with TabPane("Branches", id="tab-branches"):
+                        with Horizontal(classes="toolbar"):
+                            yield Button("+ New (b)", id="btn-new-branch", variant="primary")
+                            yield Button("Switch (Enter)", id="btn-switch-branch")
+                            yield Button("Delete (d)", id="btn-delete-branch", variant="error")
+                            yield Button("Pull (p)", id="btn-pull")
+                            yield Button("Push (P)", id="btn-push")
+                        yield DataTable(id="branches-table", cursor_type="row")
+                    with TabPane("Files", id="tab-files"):
+                        yield DirectoryTree(self.git.repo_path, id="files-tree")
+                    with TabPane("Issues", id="tab-issues"):
+                        with Horizontal(classes="toolbar"):
+                            yield Button("+ New", id="btn-new-issue", variant="primary")
+                            yield Button("Toggle Open/Closed", id="btn-toggle-issue")
+                            yield Button("Sync GitHub (gh)", id="btn-sync-gh")
+                        yield DataTable(id="issues-table", cursor_type="row")
+            with Vertical(id="right-pane"):
+                yield RichLog(id="detail-view", wrap=False, highlight=True, markup=False)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self._setup_tables()
+        self._apply_issue_tab_visibility()
+        self.refresh_all_data()
+
+    def _setup_tables(self) -> None:
+        self.query_one("#commits-table", DataTable).add_columns("Hash", "Author", "When", "Subject")
+        self.query_one("#status-table", DataTable).add_columns("State", "File Path")
+        self.query_one("#branches-table", DataTable).add_columns("*", "Branch", "Commit", "Subject")
+        self.query_one("#issues-table", DataTable).add_columns("ID", "Status", "Label", "Source", "Title")
+
+    def _apply_issue_tab_visibility(self) -> None:
+        tabs = self.query_one("#tabs", TabbedContent)
+        if self.issues_enabled:
+            tabs.show_tab("tab-issues")
+        else:
+            tabs.hide_tab("tab-issues")
+
+    def _show_detail(self, content: str, lexer: Optional[str] = None) -> None:
+        lines = content.splitlines()
+        if len(lines) > MAX_PREVIEW_LINES:
+            content = (
+                "\n".join(lines[:MAX_PREVIEW_LINES])
+                + f"\n\n... [Truncated {len(lines) - MAX_PREVIEW_LINES} lines for performance]"
+            )
+        log = self.query_one("#detail-view", RichLog)
+        log.clear()
+        if lexer:
+            log.write(Syntax(content, lexer, theme="monokai", line_numbers=True))
+        else:
+            log.write(Text(content))
+
+    def _focus_active_tab_widget(self) -> None:
+        active = self.query_one("#tabs", TabbedContent).active
+        target_map = {
+            "tab-commits": "#commits-table",
+            "tab-status": "#status-table",
+            "tab-branches": "#branches-table",
+            "tab-files": "#files-tree",
+            "tab-issues": "#issues-table",
+        }
+        selector = target_map.get(active)
+        if selector:
+            self.query_one(selector).focus()
+
+    # -----------------------------------------------------------------
+    # Search Bar Handlers
+    # -----------------------------------------------------------------
+
+    def action_focus_search(self) -> None:
+        search = self.query_one("#search-input", Input)
+        search.add_class("visible")
+        search.focus()
+
+    def action_clear_search(self) -> None:
+        search = self.query_one("#search-input", Input)
+        if search.has_class("visible"):
+            search.value = ""
+            search.remove_class("visible")
+            self.search_query = ""
+            self._render_commits()
+            self._render_branches()
+            self._render_issues()
+            self._focus_active_tab_widget()
+
+    @on(Input.Changed, "#search-input")
+    def on_search_changed(self, event: Input.Changed) -> None:
+        self.search_query = event.value.strip().lower()
+        self._render_commits()
+        self._render_branches()
+        self._render_issues()
+
+    @on(Input.Submitted, "#search-input")
+    def on_search_submitted(self) -> None:
+        self._focus_active_tab_widget()
+
+    # -----------------------------------------------------------------
+    # Async Data Loading & Filtered Rendering
+    # -----------------------------------------------------------------
+
+    @work(exclusive=True)
+    async def refresh_all_data(self) -> None:
+        if not await self.git.is_git_repo():
+            self.query_one("#top-bar", Static).update(
+                f"Not a Git repository: {self.git.repo_path}"
+            )
+            return
+
+        repo_name, branch, commits, status_files, branches = await asyncio.gather(
+            self.git.get_repo_name(),
+            self.git.get_current_branch(),
+            self.git.get_commits(self.commit_limit),
+            self.git.get_status_files(),
+            self.git.get_branches(),
+        )
+        self.current_branch = branch
+        self.commits_cache = commits
+        self.branches_cache = branches
+
+        issue_badge = "ON" if self.issues_enabled else "OFF"
+        self.query_one("#top-bar", Static).update(
+            f"Repo: {repo_name}  |  Branch: {branch}  |  Issues: {issue_badge} ('/' to search)"
+        )
+
+        self._render_commits()
+
+        status_tbl = self.query_one("#status-table", DataTable)
+        status_tbl.clear()
+        self.status_map.clear()
+        self.selected_status_path = None
+        if status_files:
+            for f in status_files:
+                self.status_map[f["path"]] = f["status"]
+                status_tbl.add_row(f["status"], f["path"], key=f["path"])
+        else:
+            status_tbl.add_row("--", "Working tree clean")
+
+        self._render_branches()
+        self._render_issues()
+
+    def _render_commits(self) -> None:
+        commits_tbl = self.query_one("#commits-table", DataTable)
+        commits_tbl.clear()
+        q = self.search_query
+        for c in self.commits_cache:
+            if not q or q in c["hash"].lower() or q in c["author"].lower() or q in c["subject"].lower():
+                commits_tbl.add_row(c["hash"], c["author"], c["date"], c["subject"], key=c["hash"])
+
+    def _render_branches(self) -> None:
+        branches_tbl = self.query_one("#branches-table", DataTable)
+        branches_tbl.clear()
+        self.selected_branch = None
+        q = self.search_query
+        for b in self.branches_cache:
+            if not q or q in b["name"].lower() or q in b["hash"].lower() or q in b["subject"].lower():
+                marker = "*" if b["current"] else ""
+                branches_tbl.add_row(marker, b["name"], b["hash"], b["subject"], key=b["name"])
+
+    def _render_issues(self) -> None:
+        local = self.issue_store.load()
+        self.issues_cache = local + self.gh_issues
+        issues_tbl = self.query_one("#issues-table", DataTable)
+        issues_tbl.clear()
+        q = self.search_query
+        for item in self.issues_cache:
+            haystack = (
+                f"#{item['id']} {item['status']} {item.get('label', '')} "
+                f"{item.get('source', 'local')} {item['title']}"
+            ).lower()
+            if not q or q in haystack:
+                key = f"{item['source']}:{item['id']}"
+                issues_tbl.add_row(
+                    f"#{item['id']}",
+                    item["status"].upper(),
+                    item.get("label", ""),
+                    item.get("source", "local"),
+                    item["title"],
+                    key=key,
+                )
+
+    # -----------------------------------------------------------------
+    # Selection & Preview Workers
+    # -----------------------------------------------------------------
+
+    @on(DataTable.RowHighlighted, "#commits-table")
+    @work(exclusive=True, group="detail")
+    async def on_commit_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.row_key and event.row_key.value:
+            diff_text = await self.git.get_commit_diff(event.row_key.value)
+            self._show_detail(diff_text, lexer="diff")
+
+    @on(DataTable.RowHighlighted, "#status-table")
+    @work(exclusive=True, group="detail")
+    async def on_status_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.row_key and event.row_key.value:
+            self.selected_status_path = event.row_key.value
+            diff_text = await self.git.get_file_diff(event.row_key.value)
+            self._show_detail(diff_text, lexer="diff")
+        else:
+            self.selected_status_path = None
+
+    @on(DataTable.RowHighlighted, "#branches-table")
+    @work(exclusive=True, group="detail")
+    async def on_branch_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.row_key and event.row_key.value:
+            self.selected_branch = event.row_key.value
+            _, out = await self.git.run_git("log", "-n", "15", "--oneline", event.row_key.value)
+            self._show_detail(f"Recent commits on {event.row_key.value}:\n\n{out}")
+        else:
+            self.selected_branch = None
+
+    @on(DataTable.RowSelected, "#branches-table")
+    def on_branch_selected(self, event: DataTable.RowSelected) -> None:
+        if event.row_key and event.row_key.value:
+            self._switch_branch_worker(event.row_key.value)
+
+    @on(DirectoryTree.FileSelected, "#files-tree")
+    @work(exclusive=True, group="detail")
+    async def on_file_selected(self, event: DirectoryTree.FileSelected) -> None:
+        path = event.path
+        try:
+            content = await asyncio.to_thread(
+                path.read_text, encoding="utf-8", errors="replace"
+            )
+            lexer = Syntax.guess_lexer(str(path), code=content)
+            self._show_detail(content, lexer=lexer)
+        except Exception as e:
+            self._show_detail(f"Could not read {path}:\n{e}")
+
+    @on(DataTable.RowHighlighted, "#issues-table")
+    def on_issue_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if not event.row_key or not event.row_key.value:
+            return
+        source, raw_id = event.row_key.value.split(":", 1)
+        issue_id = int(raw_id)
+        self.selected_issue_id = issue_id if source == "local" else None
+        for item in self.issues_cache:
+            if item["source"] == source and item["id"] == issue_id:
+                details = (
+                    f"Issue #{item['id']} [{item['status'].upper()}] ({item['source']})\n"
+                    f"Title: {item['title']}\n"
+                    f"Label: {item.get('label', 'none')}\n"
+                    f"{'-' * 60}\n\n"
+                    f"{item.get('body', '(No description)')}"
+                )
+                self._show_detail(details)
+                break
+
+    # -----------------------------------------------------------------
+    # Actions & Interactive Git Commands
+    # -----------------------------------------------------------------
+
+    def action_refresh_all(self) -> None:
+        self.refresh_all_data()
+        self.notify("Repository refreshed.")
+
+    def action_new_branch(self) -> None:
+        def on_modal_close(branch_name: Optional[str]) -> None:
+            if branch_name:
+                self._create_branch_worker(branch_name)
+
+        self.push_screen(NewBranchModal(), on_modal_close)
+
+    @work(exclusive=True, group="git_ops")
+    async def _create_branch_worker(self, branch_name: str) -> None:
+        ok, out = await self.git.create_branch(branch_name)
+        if ok:
+            self.notify(f"Created and switched to '{branch_name}'.")
+            self.refresh_all_data()
+        else:
+            self.notify(f"Create branch failed: {out}", severity="error")
+
+    def action_delete_branch(self) -> None:
+        tabs = self.query_one("#tabs", TabbedContent)
+        if tabs.active != "tab-branches":
+            return
+        if not self.selected_branch:
+            self.notify("Select a branch to delete first.", severity="warning")
+            return
+        if self.selected_branch == self.current_branch:
+            self.notify("Cannot delete the currently checked-out branch.", severity="error")
+            return
+        if self.selected_branch.startswith("origin/"):
+            self.notify("Remote branches cannot be deleted locally.", severity="warning")
+            return
+
+        target = self.selected_branch
+
+        def on_confirm(mode: Optional[str]) -> None:
+            if mode in ("soft", "force"):
+                self._delete_branch_worker(target, force=(mode == "force"))
+
+        self.push_screen(ConfirmDeleteBranchModal(target), on_confirm)
+
+    @work(exclusive=True, group="git_ops")
+    async def _delete_branch_worker(self, branch_name: str, force: bool = False) -> None:
+        ok, out = await self.git.delete_branch(branch_name, force=force)
+        if ok:
+            self.notify(f"Deleted branch '{branch_name}'.")
+            self.refresh_all_data()
+        else:
+            self.notify(f"Delete failed: {out}", severity="error")
+
+    @work(exclusive=True, group="git_ops")
+    async def _switch_branch_worker(self, branch_name: str) -> None:
+        if branch_name == self.current_branch:
+            self.notify(f"Already on branch '{branch_name}'.")
+            return
+        self.notify(f"Switching to '{branch_name}'...")
+        ok, out = await self.git.switch_branch(branch_name)
+        if ok:
+            self.notify(f"Switched to '{branch_name}'.")
+            self.refresh_all_data()
+        else:
+            self.notify(f"Switch failed: {out}", severity="error")
+
+    @work(exclusive=True, group="git_ops")
+    async def action_git_pull(self) -> None:
+        self.notify("Running git pull...")
+        ok, out = await self.git.pull()
+        if ok:
+            summary = out.splitlines()[-1] if out else "Up to date."
+            self.notify(f"Pull complete: {summary}")
+            self.refresh_all_data()
+        else:
+            self.notify(f"Pull failed: {out}", severity="error")
+
+    @work(exclusive=True, group="git_ops")
+    async def action_git_push(self) -> None:
+        self.notify("Running git push...")
+        ok, out = await self.git.push()
+        if ok:
+            self.notify("Push complete.")
+            self.refresh_all_data()
+        else:
+            self.notify(f"Push failed: {out}", severity="error")
+
+    @work(exclusive=True, group="git_ops")
+    async def action_toggle_stage(self) -> None:
+        tabs = self.query_one("#tabs", TabbedContent)
+        if tabs.active != "tab-status":
+            return
+        if not self.selected_status_path or self.selected_status_path not in self.status_map:
+            self.notify("Select a changed file in the Status tab first.", severity="warning")
+            return
+        code = self.status_map[self.selected_status_path]
+        ok, msg = await self.git.toggle_stage(code, self.selected_status_path)
+        self.notify(msg, severity="information" if ok else "error")
+        self.refresh_all_data()
+
+    def action_open_commit(self) -> None:
+        def on_commit_close(message: Optional[str]) -> None:
+            if message:
+                self._perform_commit(message)
+
+        self.push_screen(CommitModal(), on_commit_close)
+
+    @work(exclusive=True, group="git_ops")
+    async def _perform_commit(self, message: str) -> None:
+        ok, out = await self.git.commit(message)
+        if ok:
+            self.notify("Commit created.")
+            self.refresh_all_data()
+        else:
+            self.notify(f"Commit failed: {out}", severity="error")
+
+    def action_toggle_issues(self) -> None:
+        self.issues_enabled = not self.issues_enabled
+        self._apply_issue_tab_visibility()
+        self.refresh_all_data()
+        self.notify(f"Issue tracker {'enabled' if self.issues_enabled else 'hidden'}.")
+
+    def action_new_issue(self) -> None:
+        if not self.issues_enabled:
+            self.notify("Enable the Issue Tracker first (press 'i').", severity="warning")
+            return
+
+        def on_modal_close(result: Optional[Dict[str, str]]) -> None:
+            if result:
+                self.issue_store.add_issue(result["title"], result["body"], result["label"])
+                self._render_issues()
+                self.notify(f"Created issue: {result['title']}")
+
+        self.push_screen(NewIssueModal(), on_modal_close)
+
+    def action_toggle_issue_state(self) -> None:
+        if self.selected_issue_id is None:
+            self.notify("Select a local issue first.", severity="warning")
+            return
+        self.issue_store.toggle_status(self.selected_issue_id)
+        self._render_issues()
+        self.notify(f"Toggled status for local issue #{self.selected_issue_id}.")
+
+    @on(Button.Pressed, "#btn-stage")
+    def btn_stage(self) -> None:
+        self.action_toggle_stage()
+
+    @on(Button.Pressed, "#btn-commit")
+    def btn_commit(self) -> None:
+        self.action_open_commit()
+
+    @on(Button.Pressed, "#btn-new-branch")
+    def btn_new_branch(self) -> None:
+        self.action_new_branch()
+
+    @on(Button.Pressed, "#btn-delete-branch")
+    def btn_delete_branch(self) -> None:
+        self.action_delete_branch()
+
+    @on(Button.Pressed, "#btn-switch-branch")
+    def btn_switch_branch(self) -> None:
+        if not self.selected_branch:
+            self.notify("Select a branch first.", severity="warning")
+            return
+        self._switch_branch_worker(self.selected_branch)
+
+    @on(Button.Pressed, "#btn-pull")
+    def btn_pull(self) -> None:
+        self.action_git_pull()
+
+    @on(Button.Pressed, "#btn-push")
+    def btn_push(self) -> None:
+        self.action_git_push()
+
+    @on(Button.Pressed, "#btn-new-issue")
+    def btn_new_issue(self) -> None:
+        self.action_new_issue()
+
+    @on(Button.Pressed, "#btn-toggle-issue")
+    def btn_toggle_issue(self) -> None:
+        self.action_toggle_issue_state()
+
+    @on(Button.Pressed, "#btn-sync-gh")
+    @work(exclusive=True)
+    async def btn_sync_gh(self) -> None:
+        self.notify("Fetching GitHub issues via `gh` CLI...")
+        proc = await asyncio.create_subprocess_exec(
+            "gh",
+            "issue",
+            "list",
+            "--limit",
+            "30",
+            "--json",
+            "number,title,state,body,labels",
+            cwd=self.git.repo_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            self.notify(f"gh CLI failed: {stderr.decode().strip()}", severity="error")
+            return
+        try:
+            raw = json.loads(stdout.decode())
+            self.gh_issues = [
+                {
+                    "id": item["number"],
+                    "title": item["title"],
+                    "status": item["state"].lower(),
+                    "body": item.get("body", ""),
+                    "label": ",".join(lbl["name"] for lbl in item.get("labels", [])),
+                    "source": "github",
+                }
+                for item in raw
+            ]
+            self._render_issues()
+            self.notify(f"Loaded {len(self.gh_issues)} GitHub issues.")
+        except Exception as e:
+            self.notify(f"Parse error: {e}", severity="error")

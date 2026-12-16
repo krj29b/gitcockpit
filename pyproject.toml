@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gitcockpit"
+dynamic = ["version"]
+description = "A terminal cockpit for your git repository: commits, status, branches, files and local issues."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["git", "tui", "textual", "terminal", "issues"]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = [
+    "textual>=0.85.0",
+    "rich",
+]
+
+[project.scripts]
+gitcockpit = "gitcockpit.cli:main"
+
+[tool.hatch.version]
+path = "src/gitcockpit/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gitcockpit"]
