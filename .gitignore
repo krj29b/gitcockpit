@@ -1,1 +1,16 @@
+__pycache__/
+*.py[oc]
+build/
+dist/
+*.egg-info
+.coverage
+.venv
+.cache/
+.ruff_cache/
+.pytest_cache/
 .spec/
+*.bak
+.env
+.env.*
+*.key
+*.pem

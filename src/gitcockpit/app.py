@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from typing import Dict, List, Optional
 
 from rich.syntax import Syntax
 from rich.text import Text
@@ -32,6 +31,7 @@ MAX_PREVIEW_LINES = 800
 
 class GitRepoBrowserApp(App):
     TITLE = "Git Repository Browser"
+    AUTO_FOCUS = "#commits-table"
     CSS = """
     Screen {
         layout: vertical;
@@ -97,7 +97,9 @@ class GitRepoBrowserApp(App):
         Binding("c", "toggle_issue_state", "Close/Reopen Issue"),
     ]
 
-    def __init__(self, repo_path: str = ".", enable_issues: bool = True, commit_limit: int = 100):
+    def __init__(
+        self, repo_path: str = ".", enable_issues: bool = True, commit_limit: int = 100
+    ) -> None:
         super().__init__()
         self.git = AsyncGitHelper(repo_path)
         self.issue_store = LocalIssueStore(repo_path)
@@ -105,15 +107,15 @@ class GitRepoBrowserApp(App):
         self.commit_limit = commit_limit
 
         self.search_query: str = ""
-        self.commits_cache: List[Dict[str, str]] = []
-        self.branches_cache: List[Dict[str, str]] = []
+        self.commits_cache: list[dict[str, str]] = []
+        self.branches_cache: list[dict[str, str]] = []
         self.current_branch: str = ""
-        self.selected_branch: Optional[str] = None
-        self.status_map: Dict[str, str] = {}
-        self.selected_status_path: Optional[str] = None
-        self.gh_issues: List[Dict] = []
-        self.issues_cache: List[Dict] = []
-        self.selected_issue_id: Optional[int] = None
+        self.selected_branch: str | None = None
+        self.status_map: dict[str, str] = {}
+        self.selected_status_path: str | None = None
+        self.gh_issues: list[dict] = []
+        self.issues_cache: list[dict] = []
+        self.selected_issue_id: int | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -161,7 +163,9 @@ class GitRepoBrowserApp(App):
         self.query_one("#commits-table", DataTable).add_columns("Hash", "Author", "When", "Subject")
         self.query_one("#status-table", DataTable).add_columns("State", "File Path")
         self.query_one("#branches-table", DataTable).add_columns("*", "Branch", "Commit", "Subject")
-        self.query_one("#issues-table", DataTable).add_columns("ID", "Status", "Label", "Source", "Title")
+        self.query_one("#issues-table", DataTable).add_columns(
+            "ID", "Status", "Label", "Source", "Title"
+        )
 
     def _apply_issue_tab_visibility(self) -> None:
         tabs = self.query_one("#tabs", TabbedContent)
@@ -170,7 +174,7 @@ class GitRepoBrowserApp(App):
         else:
             tabs.hide_tab("tab-issues")
 
-    def _show_detail(self, content: str, lexer: Optional[str] = None) -> None:
+    def _show_detail(self, content: str, lexer: str | None = None) -> None:
         lines = content.splitlines()
         if len(lines) > MAX_PREVIEW_LINES:
             content = (
@@ -235,9 +239,7 @@ class GitRepoBrowserApp(App):
     @work(exclusive=True)
     async def refresh_all_data(self) -> None:
         if not await self.git.is_git_repo():
-            self.query_one("#top-bar", Static).update(
-                f"Not a Git repository: {self.git.repo_path}"
-            )
+            self.query_one("#top-bar", Static).update(f"Not a Git repository: {self.git.repo_path}")
             return
 
         repo_name, branch, commits, status_files, branches = await asyncio.gather(
@@ -277,7 +279,12 @@ class GitRepoBrowserApp(App):
         commits_tbl.clear()
         q = self.search_query
         for c in self.commits_cache:
-            if not q or q in c["hash"].lower() or q in c["author"].lower() or q in c["subject"].lower():
+            if (
+                not q
+                or q in c["hash"].lower()
+                or q in c["author"].lower()
+                or q in c["subject"].lower()
+            ):
                 commits_tbl.add_row(c["hash"], c["author"], c["date"], c["subject"], key=c["hash"])
 
     def _render_branches(self) -> None:
@@ -286,7 +293,12 @@ class GitRepoBrowserApp(App):
         self.selected_branch = None
         q = self.search_query
         for b in self.branches_cache:
-            if not q or q in b["name"].lower() or q in b["hash"].lower() or q in b["subject"].lower():
+            if (
+                not q
+                or q in b["name"].lower()
+                or q in b["hash"].lower()
+                or q in b["subject"].lower()
+            ):
                 marker = "*" if b["current"] else ""
                 branches_tbl.add_row(marker, b["name"], b["hash"], b["subject"], key=b["name"])
 
@@ -353,9 +365,7 @@ class GitRepoBrowserApp(App):
     async def on_file_selected(self, event: DirectoryTree.FileSelected) -> None:
         path = event.path
         try:
-            content = await asyncio.to_thread(
-                path.read_text, encoding="utf-8", errors="replace"
-            )
+            content = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
             lexer = Syntax.guess_lexer(str(path), code=content)
             self._show_detail(content, lexer=lexer)
         except Exception as e:
@@ -389,7 +399,7 @@ class GitRepoBrowserApp(App):
         self.notify("Repository refreshed.")
 
     def action_new_branch(self) -> None:
-        def on_modal_close(branch_name: Optional[str]) -> None:
+        def on_modal_close(branch_name: str | None) -> None:
             if branch_name:
                 self._create_branch_worker(branch_name)
 
@@ -420,7 +430,7 @@ class GitRepoBrowserApp(App):
 
         target = self.selected_branch
 
-        def on_confirm(mode: Optional[str]) -> None:
+        def on_confirm(mode: str | None) -> None:
             if mode in ("soft", "force"):
                 self._delete_branch_worker(target, force=(mode == "force"))
 
@@ -483,7 +493,7 @@ class GitRepoBrowserApp(App):
         self.refresh_all_data()
 
     def action_open_commit(self) -> None:
-        def on_commit_close(message: Optional[str]) -> None:
+        def on_commit_close(message: str | None) -> None:
             if message:
                 self._perform_commit(message)
 
@@ -509,7 +519,7 @@ class GitRepoBrowserApp(App):
             self.notify("Enable the Issue Tracker first (press 'i').", severity="warning")
             return
 
-        def on_modal_close(result: Optional[Dict[str, str]]) -> None:
+        def on_modal_close(result: dict[str, str] | None) -> None:
             if result:
                 self.issue_store.add_issue(result["title"], result["body"], result["label"])
                 self._render_issues()

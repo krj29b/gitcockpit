@@ -2,11 +2,10 @@
 
 import asyncio
 from pathlib import Path
-from typing import Dict, List
 
 
 class AsyncGitHelper:
-    def __init__(self, repo_path: str = "."):
+    def __init__(self, repo_path: str = ".") -> None:
         self.repo_path = str(Path(repo_path).resolve())
 
     async def run_git(self, *args: str) -> tuple[bool, str]:
@@ -21,7 +20,7 @@ class AsyncGitHelper:
             )
             stdout, stderr = await proc.communicate()
             if proc.returncode == 0:
-                return True, stdout.decode("utf-8", errors="replace").strip()
+                return True, stdout.decode("utf-8", errors="replace").rstrip()
             return False, stderr.decode("utf-8", errors="replace").strip()
         except Exception as e:
             return False, str(e)
@@ -38,7 +37,7 @@ class AsyncGitHelper:
         ok, branch = await self.run_git("branch", "--show-current")
         return branch if ok and branch else "HEAD (detached)"
 
-    async def get_branches(self) -> List[Dict[str, str]]:
+    async def get_branches(self) -> list[dict[str, str]]:
         ok, out = await self.run_git(
             "branch",
             "-a",
@@ -81,7 +80,7 @@ class AsyncGitHelper:
     async def push(self) -> tuple[bool, str]:
         return await self.run_git("push")
 
-    async def get_commits(self, limit: int = 100) -> List[Dict[str, str]]:
+    async def get_commits(self, limit: int = 100) -> list[dict[str, str]]:
         ok, out = await self.run_git(
             "log",
             f"-n {limit}",
@@ -107,7 +106,7 @@ class AsyncGitHelper:
         ok, out = await self.run_git("show", "--stat", "--patch", commit_hash)
         return out if ok else f"Error loading commit {commit_hash}:\n{out}"
 
-    async def get_status_files(self) -> List[Dict[str, str]]:
+    async def get_status_files(self) -> list[dict[str, str]]:
         ok, out = await self.run_git("status", "--porcelain")
         files = []
         if not ok or not out:

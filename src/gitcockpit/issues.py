@@ -2,17 +2,16 @@
 
 import json
 from pathlib import Path
-from typing import Dict, List
 
 
 class LocalIssueStore:
     """JSON-backed local issue tracker stored in .git/local_issues.json."""
 
-    def __init__(self, repo_path: str):
+    def __init__(self, repo_path: str) -> None:
         git_dir = Path(repo_path) / ".git"
         self.store_path = (git_dir if git_dir.is_dir() else Path(repo_path)) / "local_issues.json"
 
-    def load(self) -> List[Dict]:
+    def load(self) -> list[dict]:
         if not self.store_path.exists():
             return []
         try:
@@ -20,10 +19,10 @@ class LocalIssueStore:
         except Exception:
             return []
 
-    def save(self, issues: List[Dict]) -> None:
+    def save(self, issues: list[dict]) -> None:
         self.store_path.write_text(json.dumps(issues, indent=2), encoding="utf-8")
 
-    def add_issue(self, title: str, body: str, label: str = "task") -> Dict:
+    def add_issue(self, title: str, body: str, label: str = "task") -> dict:
         issues = self.load()
         next_id = max([i["id"] for i in issues], default=0) + 1
         issue = {

@@ -1,7 +1,5 @@
 """Modal dialogs: branch create/delete, commit, new issue."""
 
-from typing import Dict, Optional
-
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -9,7 +7,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static, TextArea
 
 
-class NewBranchModal(ModalScreen[Optional[str]]):
+class NewBranchModal(ModalScreen[str | None]):
     CSS = """
     NewBranchModal {
         align: center middle;
@@ -67,7 +65,7 @@ class NewBranchModal(ModalScreen[Optional[str]]):
         self.dismiss(name)
 
 
-class ConfirmDeleteBranchModal(ModalScreen[Optional[str]]):
+class ConfirmDeleteBranchModal(ModalScreen[str | None]):
     CSS = """
     ConfirmDeleteBranchModal {
         align: center middle;
@@ -89,7 +87,7 @@ class ConfirmDeleteBranchModal(ModalScreen[Optional[str]]):
     }
     """
 
-    def __init__(self, branch_name: str):
+    def __init__(self, branch_name: str) -> None:
         super().__init__()
         self.branch_name = branch_name
 
@@ -115,7 +113,7 @@ class ConfirmDeleteBranchModal(ModalScreen[Optional[str]]):
         self.dismiss("force")
 
 
-class CommitModal(ModalScreen[Optional[str]]):
+class CommitModal(ModalScreen[str | None]):
     CSS = """
     CommitModal {
         align: center middle;
@@ -169,7 +167,7 @@ class CommitModal(ModalScreen[Optional[str]]):
         self.dismiss(msg)
 
 
-class NewIssueModal(ModalScreen[Optional[Dict[str, str]]]):
+class NewIssueModal(ModalScreen[dict[str, str] | None]):
     CSS = """
     NewIssueModal {
         align: center middle;
