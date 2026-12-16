@@ -15,12 +15,19 @@ keywords = ["git", "tui", "textual", "terminal", "issues"]
 classifiers = [
     "Environment :: Console",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Version Control :: Git",
 ]
 dependencies = [
     "textual>=0.85.0",
     "rich",
 ]
+
+[project.urls]
+Homepage = "https://github.com/krj29b/gitcockpit"
+Repository = "https://github.com/krj29b/gitcockpit"
+Issues = "https://github.com/krj29b/gitcockpit/issues"
 
 [project.scripts]
 gitcockpit = "gitcockpit.cli:main"
