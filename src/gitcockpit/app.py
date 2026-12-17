@@ -131,7 +131,9 @@ class GitRepoBrowserApp(App):
         Binding("s", "stash_push", "Stash"),
         Binding("i", "toggle_issues", "Toggle Issues"),
         Binding("n", "new_issue", "New Issue"),
+        Binding("e", "edit_issue", "Edit Issue"),
         Binding("c", "toggle_issue_state", "Close/Reopen Issue"),
+        Binding("o", "open_gh_issue", "Open in Browser"),
     ]
 
     def __init__(
@@ -160,6 +162,7 @@ class GitRepoBrowserApp(App):
         self.gh_issues: list[dict] = []
         self.issues_cache: list[dict] = []
         self.selected_issue_id: int | None = None
+        self.selected_gh_issue_id: int | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -214,8 +217,11 @@ class GitRepoBrowserApp(App):
                         yield RepoDirectoryTree(self.git.repo_path, id="files-tree")
                     with TabPane("Issues", id="tab-issues"):
                         with Horizontal(classes="toolbar"):
-                            yield Button("+ New", id="btn-new-issue", variant="primary")
+                            yield Button("+ New (n)", id="btn-new-issue", variant="primary")
+                            yield Button("Edit (e)", id="btn-edit-issue")
+                            yield Button("Delete (x)", id="btn-delete-issue", variant="error")
                             yield Button("Toggle Open/Closed", id="btn-toggle-issue")
+                            yield Button("Open (o)", id="btn-open-issue")
                             yield Button("Sync GitHub (gh)", id="btn-sync-gh")
                         yield DataTable(id="issues-table", cursor_type="row")
             with Vertical(id="right-pane"):
@@ -520,6 +526,7 @@ class GitRepoBrowserApp(App):
         source, raw_id = event.row_key.value.split(":", 1)
         issue_id = int(raw_id)
         self.selected_issue_id = issue_id if source == "local" else None
+        self.selected_gh_issue_id = issue_id if source == "github" else None
         for item in self.issues_cache:
             if item["source"] == source and item["id"] == issue_id:
                 details = (
@@ -836,6 +843,9 @@ class GitRepoBrowserApp(App):
             self._git_op_worker("Fetch", self.git.fetch)
 
     def action_discard_file(self) -> None:
+        if self._on_tab("tab-issues"):
+            self.action_delete_issue()
+            return
         if not self._on_tab("tab-status"):
             return
         path = self.selected_status_path
@@ -910,6 +920,76 @@ class GitRepoBrowserApp(App):
         self._render_issues()
         self.notify(f"Toggled status for local issue #{self.selected_issue_id}.")
 
+    def action_edit_issue(self) -> None:
+        if not self.issues_enabled or not self._on_tab("tab-issues"):
+            return
+        if self.selected_issue_id is None:
+            self.notify("Select a local issue first.", severity="warning")
+            return
+        issue_id = self.selected_issue_id
+        target = next(
+            (i for i in self.issues_cache if i["source"] == "local" and i["id"] == issue_id),
+            None,
+        )
+        if target is None:
+            return
+
+        def on_modal_close(result: dict[str, str] | None) -> None:
+            if result:
+                self.issue_store.update_issue(
+                    issue_id, result["title"], result["body"], result["label"]
+                )
+                self._render_issues()
+                self.notify(f"Updated local issue #{issue_id}.")
+
+        self.push_screen(NewIssueModal(target), on_modal_close)
+
+    def action_delete_issue(self) -> None:
+        if not self.issues_enabled or not self._on_tab("tab-issues"):
+            return
+        if self.selected_issue_id is None:
+            self.notify("Select a local issue first.", severity="warning")
+            return
+        issue_id = self.selected_issue_id
+
+        def on_confirm(ok: bool | None) -> None:
+            if ok:
+                self.issue_store.delete_issue(issue_id)
+                self.selected_issue_id = None
+                self._render_issues()
+                self.notify(f"Deleted local issue #{issue_id}.")
+
+        self.push_screen(
+            ConfirmModal(f"Delete local issue #{issue_id}?", "This cannot be undone.", "Delete"),
+            on_confirm,
+        )
+
+    def action_open_gh_issue(self) -> None:
+        if not self.issues_enabled or not self._on_tab("tab-issues"):
+            return
+        if self.selected_gh_issue_id is None:
+            self.notify("Select a GitHub issue first.", severity="warning")
+            return
+        self._open_gh_issue_worker(self.selected_gh_issue_id)
+
+    @work(exclusive=True)
+    async def _open_gh_issue_worker(self, issue_id: int) -> None:
+        proc = await asyncio.create_subprocess_exec(
+            "gh",
+            "issue",
+            "view",
+            str(issue_id),
+            "--web",
+            cwd=self.git.repo_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            self.notify(f"gh CLI failed: {stderr.decode().strip()}", severity="error")
+        else:
+            self.notify(f"Opened GitHub issue #{issue_id} in browser.")
+
     @on(Button.Pressed, "#btn-stage")
     def btn_stage(self) -> None:
         self.action_toggle_stage()
@@ -977,9 +1057,21 @@ class GitRepoBrowserApp(App):
     def btn_new_issue(self) -> None:
         self.action_new_issue()
 
+    @on(Button.Pressed, "#btn-edit-issue")
+    def btn_edit_issue(self) -> None:
+        self.action_edit_issue()
+
+    @on(Button.Pressed, "#btn-delete-issue")
+    def btn_delete_issue(self) -> None:
+        self.action_delete_issue()
+
     @on(Button.Pressed, "#btn-toggle-issue")
     def btn_toggle_issue(self) -> None:
         self.action_toggle_issue_state()
+
+    @on(Button.Pressed, "#btn-open-issue")
+    def btn_open_issue(self) -> None:
+        self.action_open_gh_issue()
 
     @on(Button.Pressed, "#btn-sync-gh")
     @work(exclusive=True)

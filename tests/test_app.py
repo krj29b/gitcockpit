@@ -489,3 +489,88 @@ def test_reset_modal_and_merge_guard(repo: Path) -> None:
             assert not isinstance(app.screen, ConfirmModal)
 
     asyncio.run(scenario())
+
+
+def test_edit_and_delete_local_issue(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        app.issue_store.add_issue("Old title", "Old body", "bug")
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            app.query_one("#tabs", TabbedContent).active = "tab-issues"
+            await pilot.pause(0.3)
+            await pilot.press("e")  # nothing selected yet: warning only
+            app.query_one("#issues-table", DataTable).focus()
+            await pilot.press("down", "up")
+            await pilot.pause(0.3)
+            assert app.selected_issue_id == 1
+
+            await pilot.press("e")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, NewIssueModal)
+            assert app.screen.query_one("#issue-title", Input).value == "Old title"
+            app.screen.query_one("#issue-title", Input).value = "New title"
+            await pilot.click("#create")
+            await pilot.pause(0.5)
+            assert app.issue_store.load()[0]["title"] == "New title"
+
+            await pilot.press("x")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.click("#cancel")
+            await pilot.pause(0.3)
+            assert len(app.issue_store.load()) == 1
+
+            await pilot.press("x")
+            await pilot.pause(0.3)
+            await pilot.click("#confirm")
+            await pilot.pause(0.5)
+            assert app.issue_store.load() == []
+
+    asyncio.run(scenario())
+
+
+def test_open_gh_issue_in_browser(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    orig_exec = asyncio.create_subprocess_exec
+
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b""
+
+    async def fake_exec(*args: str, **kwargs: object) -> object:
+        if args and args[0] == "gh":
+            calls.append(args)
+            return FakeProc()
+        return await orig_exec(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        app.gh_issues = [
+            {
+                "id": 42,
+                "title": "GH Bug",
+                "status": "open",
+                "body": "details",
+                "label": "bug",
+                "source": "github",
+            }
+        ]
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            await pilot.press("o")  # ignored outside tab-issues
+            app.query_one("#tabs", TabbedContent).active = "tab-issues"
+            await pilot.pause(0.3)
+            app.query_one("#issues-table", DataTable).focus()
+            await pilot.press("down", "up")
+            await pilot.pause(0.3)
+            assert app.selected_gh_issue_id == 42
+            await pilot.press("o")
+            await pilot.pause(0.5)
+            assert calls == [("gh", "issue", "view", "42", "--web")]
+
+    asyncio.run(scenario())

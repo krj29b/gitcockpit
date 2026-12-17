@@ -306,18 +306,29 @@ class NewIssueModal(ModalScreen[dict[str, str] | None]):
     }
     """
 
+    def __init__(self, issue: dict | None = None) -> None:
+        super().__init__()
+        self.issue = issue
+
     def compose(self) -> ComposeResult:
+        heading = "Edit Local Issue" if self.issue else "Create New Local Issue"
+        submit_label = "Save" if self.issue else "Create Issue"
+        title_val = self.issue["title"] if self.issue else ""
+        label_val = self.issue.get("label", "task") if self.issue else "task"
+        body_val = self.issue.get("body", "") if self.issue else ""
         with Vertical(id="dialog"):
-            yield Static("Create New Local Issue")
+            yield Static(heading)
             yield Label("Title")
-            yield Input(placeholder="Bug: crash on empty commit...", id="issue-title")
+            yield Input(
+                value=title_val, placeholder="Bug: crash on empty commit...", id="issue-title"
+            )
             yield Label("Label (e.g., bug, feature, task)")
-            yield Input(value="task", id="issue-label")
+            yield Input(value=label_val, id="issue-label")
             yield Label("Description")
-            yield TextArea(id="issue-body")
+            yield TextArea(body_val, id="issue-body")
             with Horizontal(id="buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
-                yield Button("Create Issue", variant="primary", id="create")
+                yield Button(submit_label, variant="primary", id="create")
 
     @on(Button.Pressed, "#cancel")
     def handle_cancel(self) -> None:

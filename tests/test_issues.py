@@ -32,3 +32,20 @@ def test_corrupt_store_is_treated_as_empty(tmp_path: Path) -> None:
     store = LocalIssueStore(str(tmp_path))
     store.store_path.write_text("{not json", encoding="utf-8")
     assert store.load() == []
+
+
+def test_update_and_delete_issue(tmp_path: Path) -> None:
+    store = LocalIssueStore(str(tmp_path))
+    first = store.add_issue("Old", "body", "bug")
+    store.add_issue("Keep", "stay", "task")
+
+    assert store.update_issue(first["id"], "New", "updated", "feature")
+    assert not store.update_issue(999, "X", "Y")
+    loaded = store.load()
+    assert loaded[0]["title"] == "New"
+    assert loaded[0]["body"] == "updated"
+    assert loaded[0]["label"] == "feature"
+
+    assert store.delete_issue(first["id"])
+    assert not store.delete_issue(999)
+    assert [i["title"] for i in store.load()] == ["Keep"]

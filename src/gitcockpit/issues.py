@@ -44,3 +44,22 @@ class LocalIssueStore:
                 issue["status"] = "closed" if issue["status"] == "open" else "open"
                 break
         self.save(issues)
+
+    def update_issue(self, issue_id: int, title: str, body: str, label: str = "task") -> bool:
+        issues = self.load()
+        for issue in issues:
+            if issue["id"] == issue_id:
+                issue["title"] = title
+                issue["body"] = body
+                issue["label"] = label
+                self.save(issues)
+                return True
+        return False
+
+    def delete_issue(self, issue_id: int) -> bool:
+        issues = self.load()
+        remaining = [i for i in issues if i["id"] != issue_id]
+        if len(remaining) == len(issues):
+            return False
+        self.save(remaining)
+        return True
