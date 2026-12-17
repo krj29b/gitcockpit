@@ -332,3 +332,112 @@ class NewIssueModal(ModalScreen[dict[str, str] | None]):
             self.notify("Title is required.", severity="error")
             return
         self.dismiss({"title": title, "label": label, "body": body})
+
+
+class NewTagModal(ModalScreen[dict[str, str] | None]):
+    CSS = """
+    NewTagModal {
+        align: center middle;
+    }
+    #tag-dialog {
+        width: 56;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #tag-dialog Label {
+        margin-top: 1;
+        text-style: bold;
+    }
+    #tag-buttons {
+        align: right middle;
+        height: 3;
+        margin-top: 1;
+    }
+    #tag-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="tag-dialog"):
+            yield Static("Create annotated tag at HEAD")
+            yield Label("Tag Name")
+            yield Input(placeholder="v1.0.0", id="tag-name")
+            yield Label("Message (optional)")
+            yield Input(id="tag-msg")
+            with Horizontal(id="tag-buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button("Create", variant="primary", id="create-tag")
+
+    def on_mount(self) -> None:
+        self.query_one("#tag-name", Input).focus()
+
+    @on(Button.Pressed, "#cancel")
+    def handle_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Input.Submitted)
+    @on(Button.Pressed, "#create-tag")
+    def handle_create(self) -> None:
+        name = self.query_one("#tag-name", Input).value.strip()
+        if not name or " " in name:
+            self.notify("Enter a valid tag name without spaces.", severity="error")
+            return
+        self.dismiss({"name": name, "message": self.query_one("#tag-msg", Input).value.strip()})
+
+
+class ResetModal(ModalScreen[str | None]):
+    CSS = """
+    ResetModal {
+        align: center middle;
+    }
+    #reset-dialog {
+        width: 64;
+        height: auto;
+        border: thick $error;
+        background: $surface;
+        padding: 1 2;
+    }
+    #reset-buttons {
+        align: right middle;
+        height: 3;
+        margin-top: 1;
+    }
+    #reset-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(self, commit_hash: str) -> None:
+        super().__init__()
+        self.commit_hash = commit_hash
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="reset-dialog"):
+            yield Static(f"Reset current branch to {self.commit_hash}?")
+            yield Static(
+                "Soft keeps index and files; Mixed keeps files; Hard DISCARDS all changes."
+            )
+            with Horizontal(id="reset-buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button("Soft", variant="primary", id="reset-soft")
+                yield Button("Mixed", variant="warning", id="reset-mixed")
+                yield Button("Hard", variant="error", id="reset-hard")
+
+    @on(Button.Pressed, "#cancel")
+    def handle_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#reset-soft")
+    def handle_soft(self) -> None:
+        self.dismiss("soft")
+
+    @on(Button.Pressed, "#reset-mixed")
+    def handle_mixed(self) -> None:
+        self.dismiss("mixed")
+
+    @on(Button.Pressed, "#reset-hard")
+    def handle_hard(self) -> None:
+        self.dismiss("hard")

@@ -12,6 +12,8 @@ from gitcockpit.modals import (
     NewBranchModal,
     NewIssueModal,
     NewStashModal,
+    NewTagModal,
+    ResetModal,
 )
 
 
@@ -383,6 +385,106 @@ def test_cherry_pick_and_revert_keys(repo: Path) -> None:
             await pilot.pause(0.3)
             assert isinstance(app.screen, ConfirmModal)
             await pilot.click("#confirm")  # cherry-picking HEAD onto itself fails cleanly
+            await pilot.pause(1.5)
+            assert not isinstance(app.screen, ConfirmModal)
+
+    asyncio.run(scenario())
+
+
+def test_load_more_commits(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo), commit_limit=1)
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            assert len(app.commits_cache) == 1
+            await pilot.press("L")
+            await pilot.pause(1)
+            assert len(app.commits_cache) == 2
+            await pilot.press("L")  # nothing left: notification only
+            await pilot.pause(0.5)
+            assert len(app.commits_cache) == 2
+            app.search_query = "first"
+            app._render_commits()
+            assert app.query_one("#commits-table", DataTable).row_count == 1
+
+    asyncio.run(scenario())
+
+
+def test_tag_create_and_delete_flow(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            await pilot.press("t")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, NewTagModal)
+            await pilot.click("#create-tag")  # name required
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, NewTagModal)
+            app.screen.query_one("#tag-name", Input).value = "v1"
+            await pilot.click("#create-tag")
+            await pilot.pause(1.5)
+            assert [t["name"] for t in app.tags_cache] == ["v1"]
+
+            app.query_one("#tabs", TabbedContent).active = "tab-tags"
+            await pilot.pause(0.3)
+            app.query_one("#btn-delete-tag", Button).press()  # nothing selected yet
+            app.query_one("#tags-table", DataTable).focus()
+            await pilot.press("down", "up")
+            await pilot.pause(0.5)
+            assert app.selected_tag == "v1"
+            app.query_one("#btn-push-tag", Button).press()  # no remote: notification only
+            await pilot.pause(1)
+            await pilot.press("d")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.click("#confirm")
+            await pilot.pause(1.5)
+            assert app.tags_cache == []
+
+    asyncio.run(scenario())
+
+
+def test_reset_modal_and_merge_guard(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            await pilot.press("M")  # wrong tab: ignored
+            await pilot.press("R")
+            await pilot.pause(0.3)
+            if not isinstance(app.screen, ResetModal):
+                app.query_one("#commits-table", DataTable).focus()
+                await pilot.press("down", "up")
+                await pilot.pause(0.5)
+                await pilot.press("R")
+                await pilot.pause(0.3)
+            assert isinstance(app.screen, ResetModal)
+            await pilot.click("#cancel")
+            await pilot.pause(0.3)
+            await pilot.press("R")
+            await pilot.pause(0.3)
+            await pilot.click("#reset-mixed")
+            await pilot.pause(1.5)
+            assert not isinstance(app.screen, ResetModal)
+
+            await app.git.run_git("branch", "old")
+            app.refresh_all_data()
+            await pilot.pause(1)
+            app.query_one("#tabs", TabbedContent).active = "tab-branches"
+            await pilot.pause(0.3)
+            app.query_one("#branches-table", DataTable).focus()
+            await pilot.pause(0.3)
+            await pilot.press("M")  # current branch selected: guarded
+            await pilot.pause(0.3)
+            assert not isinstance(app.screen, ConfirmModal)
+            await pilot.press("down")
+            await pilot.pause(0.3)
+            assert app.selected_branch == "old"
+            await pilot.press("B")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.click("#confirm")
             await pilot.pause(1.5)
             assert not isinstance(app.screen, ConfirmModal)
 

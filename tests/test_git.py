@@ -245,3 +245,91 @@ def test_blame_and_file_history(repo: Path) -> None:
         assert "History unavailable" in await git.get_file_history("C:/outside/x.txt")
 
     asyncio.run(scenario())
+
+
+def test_commit_pagination(repo: Path) -> None:
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        assert [c["subject"] for c in await git.get_commits(1)] == ["second"]
+        assert [c["subject"] for c in await git.get_commits(1, skip=1)] == ["first"]
+        assert await git.get_commits(1, skip=5) == []
+
+    asyncio.run(scenario())
+
+
+def test_tag_lifecycle(repo: Path, tmp_path: Path) -> None:
+    from conftest import run_git
+
+    remote = tmp_path / "remote.git"
+    remote.mkdir()
+    run_git(remote, "init", "--bare", "-b", "main")
+    run_git(repo, "remote", "add", "origin", str(remote))
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        assert await git.get_tags() == []
+        assert (await git.create_tag("v1", "release one"))[0]
+        assert (await git.create_tag("v2", ""))[0]
+        assert not (await git.create_tag("v1", "dup"))[0]
+        tags = await git.get_tags()
+        assert {t["name"] for t in tags} == {"v1", "v2"}
+        assert next(t for t in tags if t["name"] == "v1")["subject"] == "release one"
+        assert "release one" in await git.show_tag("v1")
+        assert "Error loading tag" in await git.show_tag("nope")
+        ok, out = await git.push_tag("v1")
+        assert ok, out
+        assert (await git.delete_tag("v1"))[0]
+        assert [t["name"] for t in await git.get_tags()] == ["v2"]
+
+    asyncio.run(scenario())
+
+
+def _diverge(repo: Path) -> None:
+    from conftest import run_git
+
+    run_git(repo, "stash", "-u")
+    run_git(repo, "switch", "-c", "other", "HEAD~1")
+    (repo / "a.txt").write_text("conflicting\n", encoding="utf-8")
+    run_git(repo, "commit", "-am", "other change")
+    run_git(repo, "switch", "main")
+
+
+def test_merge_rebase_conflicts_abort_cleanly(repo: Path) -> None:
+    _diverge(repo)
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        for op in (git.merge, git.rebase):
+            ok, out = await op("other")
+            assert not ok
+            assert "aborted" in out
+            assert await git.get_status_files() == []
+        assert await git.get_current_branch() == "main"
+
+    asyncio.run(scenario())
+
+
+def test_merge_success_and_reset_modes(repo: Path) -> None:
+    from conftest import run_git
+
+    run_git(repo, "stash", "-u")
+    run_git(repo, "switch", "-c", "feat", "HEAD~1")
+    (repo / "b.txt").write_text("b\n", encoding="utf-8")
+    run_git(repo, "add", "b.txt")
+    run_git(repo, "commit", "-m", "feat work")
+    run_git(repo, "switch", "main")
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        ok, out = await git.merge("feat")
+        assert ok, out
+        assert (repo / "b.txt").exists()
+
+        assert not (await git.reset("bogus", "HEAD"))[0]
+        assert (await git.reset("soft", "HEAD~1"))[0]
+        assert {f["path"] for f in await git.get_status_files()} == {"b.txt"}
+        assert (await git.reset("mixed", "HEAD"))[0]
+        assert (await git.reset("hard", "HEAD~1"))[0]
+        assert [c["subject"] for c in await git.get_commits(5)] == ["first"]
+
+    asyncio.run(scenario())

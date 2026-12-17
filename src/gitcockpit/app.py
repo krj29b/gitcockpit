@@ -33,6 +33,8 @@ from .modals import (
     NewBranchModal,
     NewIssueModal,
     NewStashModal,
+    NewTagModal,
+    ResetModal,
 )
 from .namib_night import use_namib_night
 
@@ -41,6 +43,7 @@ HIDDEN_DIRS = frozenset(
     {".git", "__pycache__", ".venv", "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 )
 FILE_MODES = ("content", "blame", "history")
+PAGE_SIZE = 100
 
 
 class RepoDirectoryTree(DirectoryTree):
@@ -120,6 +123,11 @@ class GitRepoBrowserApp(App):
         Binding("y", "cherry_pick", "Cherry-pick"),
         Binding("v", "revert_commit", "Revert"),
         Binding("m", "cycle_file_mode", "File View Mode"),
+        Binding("L", "load_more", "Load More"),
+        Binding("R", "reset_commit", "Reset"),
+        Binding("M", "merge_branch", "Merge"),
+        Binding("B", "rebase_branch", "Rebase"),
+        Binding("t", "new_tag", "New Tag"),
         Binding("s", "stash_push", "Stash"),
         Binding("i", "toggle_issues", "Toggle Issues"),
         Binding("n", "new_issue", "New Issue"),
@@ -146,6 +154,8 @@ class GitRepoBrowserApp(App):
         self.status_map: dict[str, str] = {}
         self.selected_status_path: str | None = None
         self.stashes_cache: list[dict[str, str]] = []
+        self.tags_cache: list[dict[str, str]] = []
+        self.selected_tag: str | None = None
         self.selected_stash: str | None = None
         self.gh_issues: list[dict] = []
         self.issues_cache: list[dict] = []
@@ -162,6 +172,11 @@ class GitRepoBrowserApp(App):
                 )
                 with TabbedContent(id="tabs"):
                     with TabPane("Commits", id="tab-commits"):
+                        with Horizontal(classes="toolbar"):
+                            yield Button("Load More (L)", id="btn-load-more")
+                            yield Button("Cherry-pick (y)", id="btn-cherry-pick")
+                            yield Button("Revert (v)", id="btn-revert")
+                            yield Button("Reset (R)", id="btn-reset", variant="error")
                         yield DataTable(id="commits-table", cursor_type="row")
                     with TabPane("Status", id="tab-status"):
                         with Horizontal(classes="toolbar"):
@@ -179,7 +194,15 @@ class GitRepoBrowserApp(App):
                             yield Button("Pull (p)", id="btn-pull")
                             yield Button("Push (P)", id="btn-push")
                             yield Button("Fetch (f)", id="btn-fetch")
+                            yield Button("Merge (M)", id="btn-merge")
+                            yield Button("Rebase (B)", id="btn-rebase")
                         yield DataTable(id="branches-table", cursor_type="row")
+                    with TabPane("Tags", id="tab-tags"):
+                        with Horizontal(classes="toolbar"):
+                            yield Button("+ New (t)", id="btn-new-tag", variant="primary")
+                            yield Button("Delete (d)", id="btn-delete-tag", variant="error")
+                            yield Button("Push", id="btn-push-tag")
+                        yield DataTable(id="tags-table", cursor_type="row")
                     with TabPane("Stashes", id="tab-stashes"):
                         with Horizontal(classes="toolbar"):
                             yield Button("Stash (s)", id="btn-stash-push", variant="primary")
@@ -216,6 +239,7 @@ class GitRepoBrowserApp(App):
             "*", "Branch", "Commit", "Sync", "Subject"
         )
         self.query_one("#stashes-table", DataTable).add_columns("Ref", "When", "Message")
+        self.query_one("#tags-table", DataTable).add_columns("Tag", "Commit", "Date", "Subject")
         self.query_one("#issues-table", DataTable).add_columns(
             "ID", "Status", "Label", "Source", "Title"
         )
@@ -248,6 +272,7 @@ class GitRepoBrowserApp(App):
             "tab-status": "#status-table",
             "tab-branches": "#branches-table",
             "tab-stashes": "#stashes-table",
+            "tab-tags": "#tags-table",
             "tab-files": "#files-tree",
             "tab-issues": "#issues-table",
         }
@@ -296,15 +321,21 @@ class GitRepoBrowserApp(App):
             self.query_one("#top-bar", Static).update(f"Not a Git repository: {self.git.repo_path}")
             return
 
-        repo_name, branch, commits, status_files, branches, stashes = await asyncio.gather(
-            self.git.get_repo_name(),
-            self.git.get_current_branch(),
-            self.git.get_commits(self.commit_limit),
-            self.git.get_status_files(),
-            self.git.get_branches(),
-            self.git.get_stashes(),
+        (
+            (repo_name, branch, commits, status_files, branches),
+            (stashes, tags),
+        ) = await asyncio.gather(
+            asyncio.gather(
+                self.git.get_repo_name(),
+                self.git.get_current_branch(),
+                self.git.get_commits(max(self.commit_limit, len(self.commits_cache))),
+                self.git.get_status_files(),
+                self.git.get_branches(),
+            ),
+            asyncio.gather(self.git.get_stashes(), self.git.get_tags()),
         )
         self.current_branch = branch
+        self.tags_cache = tags
         self.stashes_cache = stashes
         self.commits_cache = commits
         self.branches_cache = branches
@@ -332,7 +363,15 @@ class GitRepoBrowserApp(App):
 
         self._render_branches()
         self._render_stashes()
+        self._render_tags()
         self._render_issues()
+
+    def _render_tags(self) -> None:
+        tbl = self.query_one("#tags-table", DataTable)
+        tbl.clear()
+        self.selected_tag = None
+        for t in self.tags_cache:
+            tbl.add_row(t["name"], t["hash"], t["date"], t["subject"], key=t["name"])
 
     def _render_stashes(self) -> None:
         tbl = self.query_one("#stashes-table", DataTable)
@@ -427,6 +466,15 @@ class GitRepoBrowserApp(App):
         else:
             self.selected_branch = None
 
+    @on(DataTable.RowHighlighted, "#tags-table")
+    @work(exclusive=True, group="detail")
+    async def on_tag_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.row_key and event.row_key.value:
+            self.selected_tag = event.row_key.value
+            self._show_detail(await self.git.show_tag(event.row_key.value), lexer="diff")
+        else:
+            self.selected_tag = None
+
     @on(DataTable.RowHighlighted, "#stashes-table")
     @work(exclusive=True, group="detail")
     async def on_stash_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -510,6 +558,9 @@ class GitRepoBrowserApp(App):
 
     def action_delete_branch(self) -> None:
         tabs = self.query_one("#tabs", TabbedContent)
+        if tabs.active == "tab-tags":
+            self._delete_tag()
+            return
         if tabs.active != "tab-branches":
             return
         if not self.selected_branch:
@@ -651,6 +702,125 @@ class GitRepoBrowserApp(App):
 
     def action_revert_commit(self) -> None:
         self._confirm_commit_op("Revert", self.git.revert)
+
+    def action_load_more(self) -> None:
+        if self._on_tab("tab-commits"):
+            self._load_more_commits()
+
+    @work(exclusive=True, group="commits_page")
+    async def _load_more_commits(self) -> None:
+        more = await self.git.get_commits(PAGE_SIZE, skip=len(self.commits_cache))
+        if not more:
+            self.notify("No more commits.")
+            return
+        self.commits_cache.extend(more)
+        self._render_commits()
+        self.notify(f"Loaded {len(more)} more commits.")
+
+    def action_reset_commit(self) -> None:
+        if not self._on_tab("tab-commits"):
+            return
+        target = self.selected_commit
+        if not target:
+            self.notify("Select a commit first.", severity="warning")
+            return
+
+        def on_mode(mode: str | None) -> None:
+            if mode:
+                self._git_op_worker(
+                    f"Reset --{mode} to {target}", lambda: self.git.reset(mode, target)
+                )
+
+        self.push_screen(ResetModal(target), on_mode)
+
+    def _confirm_branch_op(
+        self, verb: str, op: Callable[[str], Awaitable[tuple[bool, str]]]
+    ) -> None:
+        if not self._on_tab("tab-branches"):
+            return
+        target = self.selected_branch
+        if not target:
+            self.notify("Select a branch first.", severity="warning")
+            return
+        if target == self.current_branch:
+            self.notify(f"Cannot {verb.lower()} a branch into itself.", severity="error")
+            return
+
+        def on_confirm(ok: bool | None) -> None:
+            if ok:
+                self._git_op_worker(f"{verb} {target}", lambda: op(target))
+
+        detail = f"{verb} '{target}' into '{self.current_branch}'. Conflicts abort the operation."
+        self.push_screen(ConfirmModal(f"{verb} {target}?", detail, verb), on_confirm)
+
+    def action_merge_branch(self) -> None:
+        self._confirm_branch_op("Merge", self.git.merge)
+
+    def action_rebase_branch(self) -> None:
+        self._confirm_branch_op("Rebase", self.git.rebase)
+
+    def action_new_tag(self) -> None:
+        def on_close(result: dict[str, str] | None) -> None:
+            if result:
+                name, message = result["name"], result["message"]
+                self._git_op_worker(f"Tag {name}", lambda: self.git.create_tag(name, message))
+
+        self.push_screen(NewTagModal(), on_close)
+
+    def _delete_tag(self) -> None:
+        name = self.selected_tag
+        if not name:
+            self.notify("Select a tag first.", severity="warning")
+            return
+
+        def on_confirm(ok: bool | None) -> None:
+            if ok:
+                self._git_op_worker(f"Delete tag {name}", lambda: self.git.delete_tag(name))
+
+        self.push_screen(ConfirmModal(f"Delete tag '{name}'?", "", "Delete"), on_confirm)
+
+    def _push_tag(self) -> None:
+        name = self.selected_tag
+        if not name:
+            self.notify("Select a tag first.", severity="warning")
+            return
+        self._git_op_worker(f"Push tag {name}", lambda: self.git.push_tag(name))
+
+    @on(Button.Pressed, "#btn-load-more")
+    def btn_load_more(self) -> None:
+        self.action_load_more()
+
+    @on(Button.Pressed, "#btn-cherry-pick")
+    def btn_cherry_pick(self) -> None:
+        self.action_cherry_pick()
+
+    @on(Button.Pressed, "#btn-revert")
+    def btn_revert(self) -> None:
+        self.action_revert_commit()
+
+    @on(Button.Pressed, "#btn-reset")
+    def btn_reset(self) -> None:
+        self.action_reset_commit()
+
+    @on(Button.Pressed, "#btn-merge")
+    def btn_merge(self) -> None:
+        self.action_merge_branch()
+
+    @on(Button.Pressed, "#btn-rebase")
+    def btn_rebase(self) -> None:
+        self.action_rebase_branch()
+
+    @on(Button.Pressed, "#btn-new-tag")
+    def btn_new_tag(self) -> None:
+        self.action_new_tag()
+
+    @on(Button.Pressed, "#btn-delete-tag")
+    def btn_delete_tag(self) -> None:
+        self._delete_tag()
+
+    @on(Button.Pressed, "#btn-push-tag")
+    def btn_push_tag(self) -> None:
+        self._push_tag()
 
     def action_stage_all(self) -> None:
         if self._on_tab("tab-status"):

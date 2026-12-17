@@ -122,6 +122,48 @@ class AsyncGitHelper:
         await self.run_git(command, "--abort")
         return False, f"{out}\n(operation aborted, working tree restored)"
 
+    async def merge(self, branch: str) -> tuple[bool, str]:
+        return await self._run_or_abort("merge", "--no-edit", branch)
+
+    async def rebase(self, branch: str) -> tuple[bool, str]:
+        return await self._run_or_abort("rebase", branch)
+
+    async def reset(self, mode: str, commit_hash: str) -> tuple[bool, str]:
+        if mode not in ("soft", "mixed", "hard"):
+            return False, f"Unknown reset mode: {mode}"
+        return await self.run_git("reset", f"--{mode}", commit_hash)
+
+    async def get_tags(self) -> list[dict[str, str]]:
+        ok, out = await self.run_git(
+            "tag",
+            "-l",
+            "--sort=-creatordate",
+            "--format=%(refname:short)|%(objectname:short)|%(creatordate:short)|%(subject)",
+        )
+        tags = []
+        if not ok or not out:
+            return tags
+        for line in out.splitlines():
+            parts = line.split("|", 3)
+            if len(parts) == 4:
+                tags.append(
+                    {"name": parts[0], "hash": parts[1], "date": parts[2], "subject": parts[3]}
+                )
+        return tags
+
+    async def create_tag(self, name: str, message: str) -> tuple[bool, str]:
+        return await self.run_git("tag", "-a", name, "-m", message or name)
+
+    async def delete_tag(self, name: str) -> tuple[bool, str]:
+        return await self.run_git("tag", "-d", name)
+
+    async def push_tag(self, name: str) -> tuple[bool, str]:
+        return await self.run_git("push", "origin", name)
+
+    async def show_tag(self, name: str) -> str:
+        ok, out = await self.run_git("show", name)
+        return out if ok else f"Error loading tag {name}:\n{out}"
+
     def _rel(self, filepath: str) -> str:
         try:
             return Path(filepath).resolve().relative_to(self.repo_path).as_posix()
@@ -175,10 +217,13 @@ class AsyncGitHelper:
     async def stash_drop(self, ref: str) -> tuple[bool, str]:
         return await self.run_git("stash", "drop", self._stash_arg(ref))
 
-    async def get_commits(self, limit: int = 100) -> list[dict[str, str]]:
+    async def get_commits(self, limit: int = 100, skip: int = 0) -> list[dict[str, str]]:
         ok, out = await self.run_git(
             "log",
-            f"-n {limit}",
+            "-n",
+            str(limit),
+            "--skip",
+            str(skip),
             "--pretty=format:%h|%an|%ar|%s",
         )
         commits = []
