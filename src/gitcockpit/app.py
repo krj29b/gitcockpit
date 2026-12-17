@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 
 from rich.syntax import Syntax
 from rich.text import Text
@@ -24,10 +25,15 @@ from textual.widgets import (
 
 from .git import AsyncGitHelper
 from .issues import LocalIssueStore
-from .modals import CommitModal, ConfirmDeleteBranchModal, NewBranchModal, NewIssueModal
-
+from .modals import (
+    CommitModal,
+    ConfirmDeleteBranchModal,
+    ConfirmModal,
+    NewBranchModal,
+    NewIssueModal,
+    NewStashModal,
+)
 from .namib_night import use_namib_night
-
 
 MAX_PREVIEW_LINES = 800
 
@@ -95,6 +101,11 @@ class GitRepoBrowserApp(App):
         Binding("P", "git_push", "Push"),
         Binding("space", "toggle_stage", "Stage/Unstage"),
         Binding("C", "open_commit", "Commit"),
+        Binding("a", "stage_all", "Stage All"),
+        Binding("u", "unstage_all", "Unstage All"),
+        Binding("x", "discard_file", "Discard"),
+        Binding("f", "git_fetch", "Fetch"),
+        Binding("s", "stash_push", "Stash"),
         Binding("i", "toggle_issues", "Toggle Issues"),
         Binding("n", "new_issue", "New Issue"),
         Binding("c", "toggle_issue_state", "Close/Reopen Issue"),
@@ -116,6 +127,8 @@ class GitRepoBrowserApp(App):
         self.selected_branch: str | None = None
         self.status_map: dict[str, str] = {}
         self.selected_status_path: str | None = None
+        self.stashes_cache: list[dict[str, str]] = []
+        self.selected_stash: str | None = None
         self.gh_issues: list[dict] = []
         self.issues_cache: list[dict] = []
         self.selected_issue_id: int | None = None
@@ -135,6 +148,9 @@ class GitRepoBrowserApp(App):
                     with TabPane("Status", id="tab-status"):
                         with Horizontal(classes="toolbar"):
                             yield Button("Stage / Unstage (Space)", id="btn-stage")
+                            yield Button("Stage All (a)", id="btn-stage-all")
+                            yield Button("Unstage All (u)", id="btn-unstage-all")
+                            yield Button("Discard (x)", id="btn-discard", variant="error")
                             yield Button("Commit (Shift+C)", id="btn-commit", variant="primary")
                         yield DataTable(id="status-table", cursor_type="row")
                     with TabPane("Branches", id="tab-branches"):
@@ -144,7 +160,15 @@ class GitRepoBrowserApp(App):
                             yield Button("Delete (d)", id="btn-delete-branch", variant="error")
                             yield Button("Pull (p)", id="btn-pull")
                             yield Button("Push (P)", id="btn-push")
+                            yield Button("Fetch (f)", id="btn-fetch")
                         yield DataTable(id="branches-table", cursor_type="row")
+                    with TabPane("Stashes", id="tab-stashes"):
+                        with Horizontal(classes="toolbar"):
+                            yield Button("Stash (s)", id="btn-stash-push", variant="primary")
+                            yield Button("Pop", id="btn-stash-pop")
+                            yield Button("Apply", id="btn-stash-apply")
+                            yield Button("Drop", id="btn-stash-drop", variant="error")
+                        yield DataTable(id="stashes-table", cursor_type="row")
                     with TabPane("Files", id="tab-files"):
                         yield DirectoryTree(self.git.repo_path, id="files-tree")
                     with TabPane("Issues", id="tab-issues"):
@@ -157,7 +181,7 @@ class GitRepoBrowserApp(App):
                 yield RichLog(id="detail-view", wrap=False, highlight=True, markup=False)
         yield Footer()
 
-    def _load_themes(self):
+    def _load_themes(self) -> None:
         use_namib_night(self)
 
     def on_mount(self) -> None:
@@ -171,6 +195,7 @@ class GitRepoBrowserApp(App):
         self.query_one("#commits-table", DataTable).add_columns("Hash", "Author", "When", "Subject")
         self.query_one("#status-table", DataTable).add_columns("State", "File Path")
         self.query_one("#branches-table", DataTable).add_columns("*", "Branch", "Commit", "Subject")
+        self.query_one("#stashes-table", DataTable).add_columns("Ref", "When", "Message")
         self.query_one("#issues-table", DataTable).add_columns(
             "ID", "Status", "Label", "Source", "Title"
         )
@@ -202,6 +227,7 @@ class GitRepoBrowserApp(App):
             "tab-commits": "#commits-table",
             "tab-status": "#status-table",
             "tab-branches": "#branches-table",
+            "tab-stashes": "#stashes-table",
             "tab-files": "#files-tree",
             "tab-issues": "#issues-table",
         }
@@ -250,14 +276,16 @@ class GitRepoBrowserApp(App):
             self.query_one("#top-bar", Static).update(f"Not a Git repository: {self.git.repo_path}")
             return
 
-        repo_name, branch, commits, status_files, branches = await asyncio.gather(
+        repo_name, branch, commits, status_files, branches, stashes = await asyncio.gather(
             self.git.get_repo_name(),
             self.git.get_current_branch(),
             self.git.get_commits(self.commit_limit),
             self.git.get_status_files(),
             self.git.get_branches(),
+            self.git.get_stashes(),
         )
         self.current_branch = branch
+        self.stashes_cache = stashes
         self.commits_cache = commits
         self.branches_cache = branches
 
@@ -280,7 +308,15 @@ class GitRepoBrowserApp(App):
             status_tbl.add_row("--", "Working tree clean")
 
         self._render_branches()
+        self._render_stashes()
         self._render_issues()
+
+    def _render_stashes(self) -> None:
+        tbl = self.query_one("#stashes-table", DataTable)
+        tbl.clear()
+        self.selected_stash = None
+        for s in self.stashes_cache:
+            tbl.add_row(s["ref"], s["date"], s["message"], key=s["ref"])
 
     def _render_commits(self) -> None:
         commits_tbl = self.query_one("#commits-table", DataTable)
@@ -362,6 +398,15 @@ class GitRepoBrowserApp(App):
             self._show_detail(f"Recent commits on {event.row_key.value}:\n\n{out}")
         else:
             self.selected_branch = None
+
+    @on(DataTable.RowHighlighted, "#stashes-table")
+    @work(exclusive=True, group="detail")
+    async def on_stash_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.row_key and event.row_key.value:
+            self.selected_stash = event.row_key.value
+            self._show_detail(await self.git.stash_show(event.row_key.value), lexer="diff")
+        else:
+            self.selected_stash = None
 
     @on(DataTable.RowSelected, "#branches-table")
     def on_branch_selected(self, event: DataTable.RowSelected) -> None:
@@ -500,21 +545,98 @@ class GitRepoBrowserApp(App):
         self.notify(msg, severity="information" if ok else "error")
         self.refresh_all_data()
 
-    def action_open_commit(self) -> None:
-        def on_commit_close(message: str | None) -> None:
-            if message:
-                self._perform_commit(message)
+    async def action_open_commit(self) -> None:
+        last = await self.git.get_last_commit_message()
 
-        self.push_screen(CommitModal(), on_commit_close)
+        def on_commit_close(result: tuple[str, bool] | None) -> None:
+            if result:
+                self._perform_commit(*result)
+
+        self.push_screen(CommitModal(last), on_commit_close)
 
     @work(exclusive=True, group="git_ops")
-    async def _perform_commit(self, message: str) -> None:
-        ok, out = await self.git.commit(message)
+    async def _perform_commit(self, message: str, amend: bool = False) -> None:
+        ok, out = await self.git.commit(message, amend=amend)
         if ok:
-            self.notify("Commit created.")
+            self.notify("Commit amended." if amend else "Commit created.")
             self.refresh_all_data()
         else:
             self.notify(f"Commit failed: {out}", severity="error")
+
+    @work(exclusive=True, group="git_ops")
+    async def _git_op_worker(
+        self, label: str, op: Callable[[], Awaitable[tuple[bool, str]]]
+    ) -> None:
+        ok, out = await op()
+        if ok:
+            self.notify(f"{label} complete.")
+            self.refresh_all_data()
+        else:
+            self.notify(f"{label} failed: {out}", severity="error")
+
+    def _on_tab(self, tab_id: str) -> bool:
+        return self.query_one("#tabs", TabbedContent).active == tab_id
+
+    def action_stage_all(self) -> None:
+        if self._on_tab("tab-status"):
+            self._git_op_worker("Stage all", self.git.stage_all)
+
+    def action_unstage_all(self) -> None:
+        if self._on_tab("tab-status"):
+            self._git_op_worker("Unstage all", self.git.unstage_all)
+
+    def action_git_fetch(self) -> None:
+        if self._on_tab("tab-branches"):
+            self.notify("Running git fetch...")
+            self._git_op_worker("Fetch", self.git.fetch)
+
+    def action_discard_file(self) -> None:
+        if not self._on_tab("tab-status"):
+            return
+        path = self.selected_status_path
+        if not path or path not in self.status_map:
+            self.notify("Select a changed file in the Status tab first.", severity="warning")
+            return
+        code = self.status_map[path]
+        detail = (
+            "The untracked file will be deleted."
+            if code == "??"
+            else "Unstaged changes will be lost."
+        )
+
+        def on_confirm(ok: bool | None) -> None:
+            if ok:
+                self._git_op_worker(f"Discard {path}", lambda: self.git.discard(code, path))
+
+        self.push_screen(
+            ConfirmModal(f"Discard changes to '{path}'?", detail, "Discard"), on_confirm
+        )
+
+    def action_stash_push(self) -> None:
+        def on_close(message: str | None) -> None:
+            if message is not None:
+                self._git_op_worker("Stash", lambda: self.git.stash_push(message))
+
+        self.push_screen(NewStashModal(), on_close)
+
+    def _stash_action(self, label: str, op: Callable[[str], Awaitable[tuple[bool, str]]]) -> None:
+        ref = self.selected_stash
+        if not ref:
+            self.notify("Select a stash first.", severity="warning")
+            return
+        self._git_op_worker(f"{label} {ref}", lambda: op(ref))
+
+    def _stash_drop(self) -> None:
+        ref = self.selected_stash
+        if not ref:
+            self.notify("Select a stash first.", severity="warning")
+            return
+
+        def on_confirm(ok: bool | None) -> None:
+            if ok:
+                self._stash_action("Drop", self.git.stash_drop)
+
+        self.push_screen(ConfirmModal(f"Drop {ref}?", "This cannot be undone.", "Drop"), on_confirm)
 
     def action_toggle_issues(self) -> None:
         self.issues_enabled = not self.issues_enabled
@@ -547,9 +669,41 @@ class GitRepoBrowserApp(App):
     def btn_stage(self) -> None:
         self.action_toggle_stage()
 
+    @on(Button.Pressed, "#btn-stage-all")
+    def btn_stage_all(self) -> None:
+        self.action_stage_all()
+
+    @on(Button.Pressed, "#btn-unstage-all")
+    def btn_unstage_all(self) -> None:
+        self.action_unstage_all()
+
+    @on(Button.Pressed, "#btn-discard")
+    def btn_discard(self) -> None:
+        self.action_discard_file()
+
+    @on(Button.Pressed, "#btn-fetch")
+    def btn_fetch(self) -> None:
+        self.action_git_fetch()
+
+    @on(Button.Pressed, "#btn-stash-push")
+    def btn_stash_push(self) -> None:
+        self.action_stash_push()
+
+    @on(Button.Pressed, "#btn-stash-pop")
+    def btn_stash_pop(self) -> None:
+        self._stash_action("Pop", self.git.stash_pop)
+
+    @on(Button.Pressed, "#btn-stash-apply")
+    def btn_stash_apply(self) -> None:
+        self._stash_action("Apply", self.git.stash_apply)
+
+    @on(Button.Pressed, "#btn-stash-drop")
+    def btn_stash_drop(self) -> None:
+        self._stash_drop()
+
     @on(Button.Pressed, "#btn-commit")
-    def btn_commit(self) -> None:
-        self.action_open_commit()
+    async def btn_commit(self) -> None:
+        await self.action_open_commit()
 
     @on(Button.Pressed, "#btn-new-branch")
     def btn_new_branch(self) -> None:

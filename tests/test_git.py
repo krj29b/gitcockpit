@@ -111,3 +111,71 @@ def test_pull_push_without_remote_fail_cleanly(repo: Path) -> None:
         assert not (await git.push())[0]
 
     asyncio.run(scenario())
+
+
+def test_bulk_stage_discard_and_amend(repo: Path) -> None:
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        assert (await git.stage_all())[0]
+        files = {f["path"]: f["status"] for f in await git.get_status_files()}
+        assert files == {"a.txt": "M ", "new.txt": "A "}
+        assert (await git.unstage_all())[0]
+        files = {f["path"]: f["status"] for f in await git.get_status_files()}
+        assert files == {"a.txt": " M", "new.txt": "??"}
+
+        assert (await git.discard(" M", "a.txt"))[0]
+        assert (await git.discard("??", "new.txt"))[0]
+        assert await git.get_status_files() == []
+        assert not (await git.discard("M ", "a.txt"))[0]
+        ok, _ = await git.commit("amended", amend=True)
+        assert ok
+        commits = await git.get_commits(5)
+        assert [c["subject"] for c in commits] == ["amended", "first"]
+        assert (await git.get_last_commit_message()).strip() == "amended"
+
+    asyncio.run(scenario())
+
+
+def test_stash_lifecycle(repo: Path) -> None:
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        assert await git.get_stashes() == []
+        assert (await git.stash_push("wip one"))[0]
+        stashes = await git.get_stashes()
+        assert len(stashes) == 1
+        assert stashes[0]["ref"] == "stash@{0}"
+        assert "wip one" in stashes[0]["message"]
+        assert "+three" in await git.stash_show("stash@{0}")
+        assert "Error loading" in await git.stash_show("stash@{9}")
+
+        assert (await git.stash_apply("stash@{0}"))[0]
+        assert (await git.stash_drop("stash@{0}"))[0]
+        assert await git.get_stashes() == []
+        assert (await git.stash_push())[0]
+        assert (await git.stash_pop("stash@{0}"))[0]
+        assert await git.get_stashes() == []
+
+    asyncio.run(scenario())
+
+
+def test_push_sets_upstream_and_fetch(repo: Path, tmp_path: Path) -> None:
+    from conftest import run_git
+
+    remote = tmp_path / "remote.git"
+    remote.mkdir()
+    run_git(remote, "init", "--bare", "-b", "main")
+    run_git(repo, "remote", "add", "origin", str(remote))
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        assert (await git.create_branch("feature/up"))[0]
+        ok, out = await git.push()
+        assert ok, out
+        ok, upstream = await git.run_git(
+            "for-each-ref", "--format=%(upstream:short)", "refs/heads/feature/up"
+        )
+        assert ok
+        assert upstream == "origin/feature/up"
+        assert (await git.fetch())[0]
+
+    asyncio.run(scenario())

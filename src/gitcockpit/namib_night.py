@@ -18,6 +18,9 @@ Preview it:  python namib_night.py
 
 from __future__ import annotations
 
+import contextlib
+from typing import ClassVar
+
 from rich.style import Style
 from rich.terminal_theme import TerminalTheme
 from textual.app import App
@@ -94,14 +97,27 @@ def _rgb(*colors: str) -> list[tuple[int, int, int]]:
 
 # The 16 terminal colours, for Rich/ANSI output shown inside the app.
 NAMIB_NIGHT_ANSI = TerminalTheme(
-    *_rgb("#0a111a", "#e2d9cb"),
+    _rgb("#0a111a")[0],
+    _rgb("#e2d9cb")[0],
     _rgb(
-        "#252e3c", "#f46f68", "#7ccd93", "#f0bf61",
-        "#6da9eb", "#c993da", "#74cbd4", "#cfc6b8",
+        "#252e3c",
+        "#f46f68",
+        "#7ccd93",
+        "#f0bf61",
+        "#6da9eb",
+        "#c993da",
+        "#74cbd4",
+        "#cfc6b8",
     ),
     _rgb(
-        "#758194", "#fe9789", "#93e8a5", "#feda81",
-        "#92c6fc", "#e3b3f2", "#96e8ec", "#f9f5eb",
+        "#758194",
+        "#fe9789",
+        "#93e8a5",
+        "#feda81",
+        "#92c6fc",
+        "#e3b3f2",
+        "#96e8ec",
+        "#f9f5eb",
     ),
 )
 
@@ -152,13 +168,27 @@ def _demo() -> App:
     from textual.app import ComposeResult
     from textual.containers import Horizontal, Vertical
     from textual.widgets import (
-        Button, Checkbox, DataTable, Footer, Header, Input,
-        ProgressBar, RichLog, Switch, TabbedContent, TabPane, TextArea,
+        Button,
+        Checkbox,
+        DataTable,
+        Footer,
+        Header,
+        Input,
+        ProgressBar,
+        RichLog,
+        Switch,
+        TabbedContent,
+        TabPane,
+        TextArea,
     )
 
     class Demo(App):
         TITLE = "Namib Night"
-        BINDINGS = [("q", "quit", "Quit"), ("r", "refresh", "Refresh"), ("/", "search", "Search")]
+        BINDINGS: ClassVar = [
+            ("q", "quit", "Quit"),
+            ("r", "refresh", "Refresh"),
+            ("/", "search", "Search"),
+        ]
         CSS = """
         #side { width: 36; padding: 1 2; background: $background-darken-1; border-right: solid $border-blurred; }
         #side > * { margin-bottom: 1; }
@@ -194,10 +224,8 @@ def _demo() -> App:
                             area = TextArea(CODE, show_line_numbers=True, read_only=True)
                             area.register_theme(NAMIB_NIGHT_TEXT_AREA)
                             area.theme = "namib-night"
-                            try:
+                            with contextlib.suppress(Exception):  # textual[syntax] may be missing
                                 area.language = "python"
-                            except Exception:  # textual[syntax] not installed
-                                pass
                             yield area
                         with TabPane("Log"):
                             yield RichLog()

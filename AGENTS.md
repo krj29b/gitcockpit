@@ -30,7 +30,8 @@ uv run gitcockpit [repo] [--no-issues] [--limit N]
 Python >= 3.12 (matches the other repos; `unref` requires 3.11+).
 Headless smoke test:
 ```python
-async with GitRepoBrowserApp(".").run_test() as pilot: await pilot.pause(1)
+async with GitRepoBrowserApp(".").run_test() as pilot:
+    await pilot.pause(1)
 ```
 
 ## Conventions

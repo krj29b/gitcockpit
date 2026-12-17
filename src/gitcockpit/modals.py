@@ -4,7 +4,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Static, TextArea
+from textual.widgets import Button, Checkbox, Input, Label, Static, TextArea
 
 
 class NewBranchModal(ModalScreen[str | None]):
@@ -113,7 +113,102 @@ class ConfirmDeleteBranchModal(ModalScreen[str | None]):
         self.dismiss("force")
 
 
-class CommitModal(ModalScreen[str | None]):
+class ConfirmModal(ModalScreen[bool]):
+    """Generic yes/no confirmation for destructive actions."""
+
+    CSS = """
+    ConfirmModal {
+        align: center middle;
+    }
+    #confirm-dialog {
+        width: 60;
+        height: auto;
+        border: thick $error;
+        background: $surface;
+        padding: 1 2;
+    }
+    #confirm-buttons {
+        align: right middle;
+        height: 3;
+        margin-top: 1;
+    }
+    #confirm-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(self, title: str, detail: str = "", confirm_label: str = "Confirm") -> None:
+        super().__init__()
+        self.title_text = title
+        self.detail = detail
+        self.confirm_label = confirm_label
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm-dialog"):
+            yield Static(self.title_text)
+            if self.detail:
+                yield Static(self.detail)
+            with Horizontal(id="confirm-buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button(self.confirm_label, variant="error", id="confirm")
+
+    @on(Button.Pressed, "#cancel")
+    def handle_cancel(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#confirm")
+    def handle_confirm(self) -> None:
+        self.dismiss(True)
+
+
+class NewStashModal(ModalScreen[str | None]):
+    CSS = """
+    NewStashModal {
+        align: center middle;
+    }
+    #stash-dialog {
+        width: 56;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #stash-buttons {
+        align: right middle;
+        height: 3;
+        margin-top: 1;
+    }
+    #stash-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="stash-dialog"):
+            yield Static("Stash working tree changes")
+            yield Label("Message (optional)")
+            yield Input(placeholder="WIP: ...", id="stash-msg")
+            with Horizontal(id="stash-buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button("Stash", variant="primary", id="submit-stash")
+
+    def on_mount(self) -> None:
+        self.query_one("#stash-msg", Input).focus()
+
+    @on(Input.Submitted, "#stash-msg")
+    def handle_enter(self) -> None:
+        self.handle_submit()
+
+    @on(Button.Pressed, "#cancel")
+    def handle_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#submit-stash")
+    def handle_submit(self) -> None:
+        self.dismiss(self.query_one("#stash-msg", Input).value.strip())
+
+
+class CommitModal(ModalScreen[tuple[str, bool] | None]):
     CSS = """
     CommitModal {
         align: center middle;
@@ -142,11 +237,17 @@ class CommitModal(ModalScreen[str | None]):
     }
     """
 
+    def __init__(self, last_message: str = "") -> None:
+        super().__init__()
+        self.last_message = last_message
+        self._draft = ""
+
     def compose(self) -> ComposeResult:
         with Vertical(id="commit-dialog"):
             yield Static("Commit Staged Changes")
             yield Label("Commit Message")
             yield TextArea(id="commit-msg")
+            yield Checkbox("Amend last commit", id="commit-amend")
             with Horizontal(id="commit-buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
                 yield Button("Commit", variant="primary", id="submit-commit")
@@ -158,13 +259,22 @@ class CommitModal(ModalScreen[str | None]):
     def handle_cancel(self) -> None:
         self.dismiss(None)
 
+    @on(Checkbox.Changed, "#commit-amend")
+    def handle_amend_toggled(self, event: Checkbox.Changed) -> None:
+        area = self.query_one("#commit-msg", TextArea)
+        if event.value:
+            self._draft = area.text
+            area.text = self.last_message
+        else:
+            area.text = self._draft
+
     @on(Button.Pressed, "#submit-commit")
     def handle_submit(self) -> None:
         msg = self.query_one("#commit-msg", TextArea).text.strip()
         if not msg:
             self.notify("Commit message cannot be empty.", severity="error")
             return
-        self.dismiss(msg)
+        self.dismiss((msg, self.query_one("#commit-amend", Checkbox).value))
 
 
 class NewIssueModal(ModalScreen[dict[str, str] | None]):

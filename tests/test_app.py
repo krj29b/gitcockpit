@@ -2,10 +2,17 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from textual.widgets import Button, DataTable, Input, TabbedContent, TextArea
+from textual.widgets import Button, Checkbox, DataTable, Input, TabbedContent, TextArea
 
 from gitcockpit.app import GitRepoBrowserApp
-from gitcockpit.modals import CommitModal, ConfirmDeleteBranchModal, NewBranchModal, NewIssueModal
+from gitcockpit.modals import (
+    CommitModal,
+    ConfirmDeleteBranchModal,
+    ConfirmModal,
+    NewBranchModal,
+    NewIssueModal,
+    NewStashModal,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -215,5 +222,109 @@ def test_buttons_and_refresh_do_not_crash(repo: Path) -> None:
             for button_id in ("btn-switch-branch", "btn-pull", "btn-push"):
                 app.query_one(f"#{button_id}", Button).press()
                 await pilot.pause(0.8)
+
+    asyncio.run(scenario())
+
+
+def test_stage_all_unstage_all_and_fetch_keys(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            await pilot.press("a")  # ignored outside Status tab
+            await pilot.pause(0.5)
+            assert app.status_map == {"a.txt": " M", "new.txt": "??"}
+            app.query_one("#tabs", TabbedContent).active = "tab-status"
+            await pilot.pause(0.3)
+            await pilot.press("a")
+            await pilot.pause(1.5)
+            assert app.status_map == {"a.txt": "M ", "new.txt": "A "}
+            await pilot.press("u")
+            await pilot.pause(1.5)
+            assert app.status_map == {"a.txt": " M", "new.txt": "??"}
+            app.query_one("#tabs", TabbedContent).active = "tab-branches"
+            await pilot.pause(0.3)
+            await pilot.press("f")  # no remote: fails with a notification, no crash
+            await pilot.pause(1)
+
+    asyncio.run(scenario())
+
+
+def test_discard_requires_confirmation(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            app.query_one("#tabs", TabbedContent).active = "tab-status"
+            await pilot.pause(0.3)
+            await pilot.press("x")  # nothing highlighted yet
+            assert not isinstance(app.screen, ConfirmModal)
+            app.query_one("#status-table", DataTable).focus()
+            await pilot.press("down", "up")
+            await pilot.pause(0.5)
+            assert app.selected_status_path == "a.txt"
+            await pilot.press("x")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.click("#cancel")
+            await pilot.pause(0.5)
+            assert app.status_map["a.txt"] == " M"
+            await pilot.press("x")
+            await pilot.pause(0.3)
+            await pilot.click("#confirm")
+            await pilot.pause(1.5)
+            assert "a.txt" not in app.status_map
+
+    asyncio.run(scenario())
+
+
+def test_amend_prefills_message(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            await pilot.press("C")
+            await pilot.pause(0.3)
+            app.screen.query_one("#commit-msg", TextArea).text = "draft"
+            app.screen.query_one("#commit-amend", Checkbox).value = True
+            await pilot.pause(0.3)
+            assert app.screen.query_one("#commit-msg", TextArea).text.strip() == "second"
+            await pilot.click("#submit-commit")
+            await pilot.pause(1.5)
+            assert [c["subject"] for c in app.commits_cache] == ["second", "first"]
+
+    asyncio.run(scenario())
+
+
+def test_stash_tab_flow(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            app.query_one("#btn-stash-pop", Button).press()  # nothing selected: warning
+            await pilot.press("s")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, NewStashModal)
+            app.screen.query_one("#stash-msg", Input).value = "tui stash"
+            await pilot.press("enter")
+            await pilot.pause(1.5)
+            assert len(app.stashes_cache) == 1
+            assert "tui stash" in app.stashes_cache[0]["message"]
+
+            app.query_one("#tabs", TabbedContent).active = "tab-stashes"
+            await pilot.pause(0.3)
+            app.query_one("#stashes-table", DataTable).focus()
+            await pilot.pause(0.5)
+            assert app.selected_stash == "stash@{0}"
+
+            app.query_one("#btn-stash-apply", Button).press()
+            await pilot.pause(1.5)
+            assert "a.txt" in app.status_map
+            app.query_one("#btn-stash-drop", Button).press()
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.click("#confirm")
+            await pilot.pause(1.5)
+            assert app.stashes_cache == []
 
     asyncio.run(scenario())

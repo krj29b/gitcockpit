@@ -78,7 +78,68 @@ class AsyncGitHelper:
         return await self.run_git("pull")
 
     async def push(self) -> tuple[bool, str]:
-        return await self.run_git("push")
+        ok, out = await self.run_git("push")
+        if not ok and "no upstream branch" in out.lower():
+            branch = await self.get_current_branch()
+            if branch and not branch.startswith("HEAD"):
+                return await self.run_git("push", "-u", "origin", branch)
+        return ok, out
+
+    async def fetch(self) -> tuple[bool, str]:
+        return await self.run_git("fetch", "--all", "--prune")
+
+    async def stage_all(self) -> tuple[bool, str]:
+        return await self.run_git("add", "-A")
+
+    async def unstage_all(self) -> tuple[bool, str]:
+        return await self.run_git("reset")
+
+    async def discard(self, status_code: str, filepath: str) -> tuple[bool, str]:
+        """Discard unstaged changes (restore) or delete an untracked file (clean)."""
+        if status_code == "??":
+            return await self.run_git("clean", "-f", "--", filepath)
+        if len(status_code) < 2 or status_code[1] == " ":
+            return False, f"No unstaged changes to discard in {filepath}"
+        return await self.run_git("restore", "--", filepath)
+
+    async def get_last_commit_message(self) -> str:
+        ok, out = await self.run_git("log", "-1", "--pretty=%B")
+        return out if ok else ""
+
+    async def get_stashes(self) -> list[dict[str, str]]:
+        ok, out = await self.run_git("stash", "list", "--pretty=format:%gd|%ar|%gs")
+        stashes = []
+        if not ok or not out:
+            return stashes
+        for line in out.splitlines():
+            parts = line.split("|", 2)
+            if len(parts) == 3:
+                stashes.append({"ref": parts[0], "date": parts[1], "message": parts[2]})
+        return stashes
+
+    async def stash_push(self, message: str = "") -> tuple[bool, str]:
+        args = ["stash", "push"]
+        if message:
+            args += ["-m", message]
+        return await self.run_git(*args)
+
+    @staticmethod
+    def _stash_arg(ref: str) -> str:
+        """`stash@{N}` -> `N`: braces get mangled by some Windows git builds."""
+        return ref[ref.index("{") + 1 : ref.rindex("}")] if "{" in ref else ref
+
+    async def stash_show(self, ref: str) -> str:
+        ok, out = await self.run_git("stash", "show", "-p", self._stash_arg(ref))
+        return out if ok else f"Error loading {ref}:\n{out}"
+
+    async def stash_pop(self, ref: str) -> tuple[bool, str]:
+        return await self.run_git("stash", "pop", self._stash_arg(ref))
+
+    async def stash_apply(self, ref: str) -> tuple[bool, str]:
+        return await self.run_git("stash", "apply", self._stash_arg(ref))
+
+    async def stash_drop(self, ref: str) -> tuple[bool, str]:
+        return await self.run_git("stash", "drop", self._stash_arg(ref))
 
     async def get_commits(self, limit: int = 100) -> list[dict[str, str]]:
         ok, out = await self.run_git(
@@ -141,5 +202,7 @@ class AsyncGitHelper:
         ok, out = await self.run_git("add", "--", filepath)
         return ok, f"Staged {filepath}" if ok else out
 
-    async def commit(self, message: str) -> tuple[bool, str]:
+    async def commit(self, message: str, amend: bool = False) -> tuple[bool, str]:
+        if amend:
+            return await self.run_git("commit", "--amend", "-m", message)
         return await self.run_git("commit", "-m", message)
