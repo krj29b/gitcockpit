@@ -179,3 +179,69 @@ def test_push_sets_upstream_and_fetch(repo: Path, tmp_path: Path) -> None:
         assert (await git.fetch())[0]
 
     asyncio.run(scenario())
+
+
+def test_branch_sync_counters(repo: Path, tmp_path: Path) -> None:
+    from conftest import run_git
+
+    remote = tmp_path / "remote.git"
+    remote.mkdir()
+    run_git(remote, "init", "--bare", "-b", "main")
+    run_git(repo, "remote", "add", "origin", str(remote))
+    run_git(repo, "push", "-u", "origin", "main")
+    run_git(repo, "stash", "-u")
+    (repo / "b.txt").write_text("b\n", encoding="utf-8")
+    run_git(repo, "add", "b.txt")
+    run_git(repo, "commit", "-m", "local only")
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        main = next(b for b in await git.get_branches() if b["name"] == "main")
+        assert main["sync"] == "ahead 1"
+        assert main["subject"] == "local only"
+
+    asyncio.run(scenario())
+
+
+def test_cherry_pick_and_revert(repo: Path) -> None:
+    from conftest import run_git
+
+    run_git(repo, "switch", "-c", "feature")
+    (repo / "b.txt").write_text("b\n", encoding="utf-8")
+    run_git(repo, "add", "b.txt")
+    run_git(repo, "commit", "-m", "add b")
+    run_git(repo, "switch", "main")
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        ok, out = await git.run_git("rev-parse", "--short", "feature")
+        assert ok
+        ok, out = await git.cherry_pick(out)
+        assert ok, out
+        assert (repo / "b.txt").exists()
+        ok, out = await git.revert("HEAD")
+        assert ok, out
+        assert not (repo / "b.txt").exists()
+
+        # a.txt has local edits that the revert would overwrite -> fails and aborts cleanly
+        ok, out = await git.revert("HEAD~2")
+        assert not ok
+        assert "aborted" in out
+        assert (await git.run_git("status", "--porcelain"))[1].count("a.txt") == 1
+
+    asyncio.run(scenario())
+
+
+def test_blame_and_file_history(repo: Path) -> None:
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        blame = await git.get_blame(str(repo / "a.txt"))
+        assert "one" in blame
+        assert "Test" in blame
+        history = await git.get_file_history(str(repo / "a.txt"))
+        assert "second" in history
+        assert "first" in history
+        assert "Blame unavailable" in await git.get_blame(str(repo / "nope.txt"))
+        assert "History unavailable" in await git.get_file_history("C:/outside/x.txt")
+
+    asyncio.run(scenario())

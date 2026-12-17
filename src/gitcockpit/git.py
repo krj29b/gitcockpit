@@ -1,7 +1,11 @@
 """Async wrapper around the git CLI."""
 
 import asyncio
+import os
 from pathlib import Path
+
+# Force untranslated git output so parsed text (e.g. "ahead 1", "no upstream branch") is stable.
+GIT_ENV = {"LC_ALL": "C", "LANGUAGE": "C"}
 
 
 class AsyncGitHelper:
@@ -17,6 +21,7 @@ class AsyncGitHelper:
                 *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, **GIT_ENV},
             )
             stdout, stderr = await proc.communicate()
             if proc.returncode == 0:
@@ -41,20 +46,21 @@ class AsyncGitHelper:
         ok, out = await self.run_git(
             "branch",
             "-a",
-            "--format=%(HEAD)|%(refname:short)|%(objectname:short)|%(subject)",
+            "--format=%(HEAD)|%(refname:short)|%(objectname:short)|%(upstream:track)|%(subject)",
         )
         branches = []
         if not ok or not out:
             return branches
         for line in out.splitlines():
-            parts = line.split("|", 3)
-            if len(parts) == 4:
+            parts = line.split("|", 4)
+            if len(parts) == 5:
                 branches.append(
                     {
                         "current": parts[0].strip() == "*",
                         "name": parts[1].strip(),
                         "hash": parts[2].strip(),
-                        "subject": parts[3].strip(),
+                        "sync": parts[3].strip().strip("[]"),
+                        "subject": parts[4].strip(),
                     }
                 )
         return branches
@@ -101,6 +107,34 @@ class AsyncGitHelper:
         if len(status_code) < 2 or status_code[1] == " ":
             return False, f"No unstaged changes to discard in {filepath}"
         return await self.run_git("restore", "--", filepath)
+
+    async def cherry_pick(self, commit_hash: str) -> tuple[bool, str]:
+        return await self._run_or_abort("cherry-pick", commit_hash)
+
+    async def revert(self, commit_hash: str) -> tuple[bool, str]:
+        return await self._run_or_abort("revert", "--no-edit", commit_hash)
+
+    async def _run_or_abort(self, command: str, *args: str) -> tuple[bool, str]:
+        """Run cherry-pick/revert; on failure (e.g. conflict) abort to leave a clean tree."""
+        ok, out = await self.run_git(command, *args)
+        if ok:
+            return ok, out
+        await self.run_git(command, "--abort")
+        return False, f"{out}\n(operation aborted, working tree restored)"
+
+    def _rel(self, filepath: str) -> str:
+        try:
+            return Path(filepath).resolve().relative_to(self.repo_path).as_posix()
+        except ValueError:
+            return filepath
+
+    async def get_blame(self, filepath: str) -> str:
+        ok, out = await self.run_git("blame", "--date=short", "--", self._rel(filepath))
+        return out if ok else f"Blame unavailable:\n{out}"
+
+    async def get_file_history(self, filepath: str) -> str:
+        ok, out = await self.run_git("log", "-n", "30", "-p", "--", self._rel(filepath))
+        return out if ok else f"History unavailable:\n{out}"
 
     async def get_last_commit_message(self) -> str:
         ok, out = await self.run_git("log", "-1", "--pretty=%B")

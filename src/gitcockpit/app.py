@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
+from pathlib import Path
 
 from rich.syntax import Syntax
 from rich.text import Text
@@ -36,6 +37,17 @@ from .modals import (
 from .namib_night import use_namib_night
 
 MAX_PREVIEW_LINES = 800
+HIDDEN_DIRS = frozenset(
+    {".git", "__pycache__", ".venv", "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+)
+FILE_MODES = ("content", "blame", "history")
+
+
+class RepoDirectoryTree(DirectoryTree):
+    """DirectoryTree that hides `.git` and common build/cache directories."""
+
+    def filter_paths(self, paths: Iterable[Path]) -> list[Path]:
+        return [p for p in paths if p.name not in HIDDEN_DIRS]
 
 
 class GitRepoBrowserApp(App):
@@ -105,6 +117,9 @@ class GitRepoBrowserApp(App):
         Binding("u", "unstage_all", "Unstage All"),
         Binding("x", "discard_file", "Discard"),
         Binding("f", "git_fetch", "Fetch"),
+        Binding("y", "cherry_pick", "Cherry-pick"),
+        Binding("v", "revert_commit", "Revert"),
+        Binding("m", "cycle_file_mode", "File View Mode"),
         Binding("s", "stash_push", "Stash"),
         Binding("i", "toggle_issues", "Toggle Issues"),
         Binding("n", "new_issue", "New Issue"),
@@ -125,6 +140,9 @@ class GitRepoBrowserApp(App):
         self.branches_cache: list[dict[str, str]] = []
         self.current_branch: str = ""
         self.selected_branch: str | None = None
+        self.selected_commit: str | None = None
+        self.selected_file: Path | None = None
+        self.file_mode: str = "content"
         self.status_map: dict[str, str] = {}
         self.selected_status_path: str | None = None
         self.stashes_cache: list[dict[str, str]] = []
@@ -170,7 +188,7 @@ class GitRepoBrowserApp(App):
                             yield Button("Drop", id="btn-stash-drop", variant="error")
                         yield DataTable(id="stashes-table", cursor_type="row")
                     with TabPane("Files", id="tab-files"):
-                        yield DirectoryTree(self.git.repo_path, id="files-tree")
+                        yield RepoDirectoryTree(self.git.repo_path, id="files-tree")
                     with TabPane("Issues", id="tab-issues"):
                         with Horizontal(classes="toolbar"):
                             yield Button("+ New", id="btn-new-issue", variant="primary")
@@ -194,7 +212,9 @@ class GitRepoBrowserApp(App):
     def _setup_tables(self) -> None:
         self.query_one("#commits-table", DataTable).add_columns("Hash", "Author", "When", "Subject")
         self.query_one("#status-table", DataTable).add_columns("State", "File Path")
-        self.query_one("#branches-table", DataTable).add_columns("*", "Branch", "Commit", "Subject")
+        self.query_one("#branches-table", DataTable).add_columns(
+            "*", "Branch", "Commit", "Sync", "Subject"
+        )
         self.query_one("#stashes-table", DataTable).add_columns("Ref", "When", "Message")
         self.query_one("#issues-table", DataTable).add_columns(
             "ID", "Status", "Label", "Source", "Title"
@@ -290,8 +310,11 @@ class GitRepoBrowserApp(App):
         self.branches_cache = branches
 
         issue_badge = "ON" if self.issues_enabled else "OFF"
+        sync = next((b["sync"] for b in branches if b["current"] and b["sync"]), "")
+        sync_badge = f" [{sync}]" if sync else ""
         self.query_one("#top-bar", Static).update(
-            f"Repo: {repo_name}  |  Branch: {branch}  |  Issues: {issue_badge} ('/' to search)"
+            f"Repo: {repo_name}  |  Branch: {branch}{sync_badge}  |  Issues: {issue_badge} "
+            "('/' to search)"
         )
 
         self._render_commits()
@@ -344,7 +367,9 @@ class GitRepoBrowserApp(App):
                 or q in b["subject"].lower()
             ):
                 marker = "*" if b["current"] else ""
-                branches_tbl.add_row(marker, b["name"], b["hash"], b["subject"], key=b["name"])
+                branches_tbl.add_row(
+                    marker, b["name"], b["hash"], b["sync"], b["subject"], key=b["name"]
+                )
 
     def _render_issues(self) -> None:
         local = self.issue_store.load()
@@ -376,8 +401,11 @@ class GitRepoBrowserApp(App):
     @work(exclusive=True, group="detail")
     async def on_commit_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.row_key and event.row_key.value:
+            self.selected_commit = event.row_key.value
             diff_text = await self.git.get_commit_diff(event.row_key.value)
             self._show_detail(diff_text, lexer="diff")
+        else:
+            self.selected_commit = None
 
     @on(DataTable.RowHighlighted, "#status-table")
     @work(exclusive=True, group="detail")
@@ -414,15 +442,28 @@ class GitRepoBrowserApp(App):
             self._switch_branch_worker(event.row_key.value)
 
     @on(DirectoryTree.FileSelected, "#files-tree")
+    def on_file_selected(self, event: DirectoryTree.FileSelected) -> None:
+        self.selected_file = event.path
+        self._load_file_view()
+
     @work(exclusive=True, group="detail")
-    async def on_file_selected(self, event: DirectoryTree.FileSelected) -> None:
-        path = event.path
-        try:
-            content = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
-            lexer = Syntax.guess_lexer(str(path), code=content)
-            self._show_detail(content, lexer=lexer)
-        except Exception as e:
-            self._show_detail(f"Could not read {path}:\n{e}")
+    async def _load_file_view(self) -> None:
+        path = self.selected_file
+        if path is None:
+            return
+        if self.file_mode == "blame":
+            self._show_detail(await self.git.get_blame(str(path)))
+        elif self.file_mode == "history":
+            self._show_detail(await self.git.get_file_history(str(path)), lexer="diff")
+        else:
+            try:
+                content = await asyncio.to_thread(
+                    path.read_text, encoding="utf-8", errors="replace"
+                )
+                lexer = Syntax.guess_lexer(str(path), code=content)
+                self._show_detail(content, lexer=lexer)
+            except Exception as e:
+                self._show_detail(f"Could not read {path}:\n{e}")
 
     @on(DataTable.RowHighlighted, "#issues-table")
     def on_issue_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -576,6 +617,40 @@ class GitRepoBrowserApp(App):
 
     def _on_tab(self, tab_id: str) -> bool:
         return self.query_one("#tabs", TabbedContent).active == tab_id
+
+    def action_cycle_file_mode(self) -> None:
+        if not self._on_tab("tab-files"):
+            return
+        self.file_mode = FILE_MODES[(FILE_MODES.index(self.file_mode) + 1) % len(FILE_MODES)]
+        self.notify(f"File view: {self.file_mode}")
+        self._load_file_view()
+
+    def _confirm_commit_op(
+        self,
+        verb: str,
+        op: Callable[[str], Awaitable[tuple[bool, str]]],
+    ) -> None:
+        if not self._on_tab("tab-commits"):
+            return
+        target = self.selected_commit
+        if not target:
+            self.notify("Select a commit first.", severity="warning")
+            return
+
+        def on_confirm(ok: bool | None) -> None:
+            if ok:
+                self._git_op_worker(f"{verb} {target}", lambda: op(target))
+
+        self.push_screen(
+            ConfirmModal(f"{verb} commit {target}?", "Applies on the current branch.", verb),
+            on_confirm,
+        )
+
+    def action_cherry_pick(self) -> None:
+        self._confirm_commit_op("Cherry-pick", self.git.cherry_pick)
+
+    def action_revert_commit(self) -> None:
+        self._confirm_commit_op("Revert", self.git.revert)
 
     def action_stage_all(self) -> None:
         if self._on_tab("tab-status"):

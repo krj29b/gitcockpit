@@ -328,3 +328,62 @@ def test_stash_tab_flow(repo: Path) -> None:
             assert app.stashes_cache == []
 
     asyncio.run(scenario())
+
+
+def test_files_tree_hides_noise_and_cycles_modes(repo: Path) -> None:
+    from textual.widgets import DirectoryTree
+
+    (repo / "__pycache__").mkdir()
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            app.query_one("#tabs", TabbedContent).active = "tab-files"
+            await pilot.pause(0.5)
+            tree = app.query_one("#files-tree", DirectoryTree)
+            names = {n.data.path.name for n in tree.root.children if n.data}
+            assert "a.txt" in names
+            assert ".git" not in names
+            assert "__pycache__" not in names
+
+            await pilot.press("m")  # no file selected yet: mode still cycles safely
+            assert app.file_mode == "blame"
+            app.selected_file = repo / "a.txt"
+            await pilot.press("m")
+            await pilot.pause(1)
+            assert app.file_mode == "history"
+            await pilot.press("m")
+            await pilot.pause(0.5)
+            assert app.file_mode == "content"
+
+    asyncio.run(scenario())
+
+
+def test_cherry_pick_and_revert_keys(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            await pilot.press("y")  # nothing highlighted yet or modal; must not crash
+            await pilot.pause(0.3)
+            while isinstance(app.screen, ConfirmModal):
+                await pilot.click("#cancel")
+                await pilot.pause(0.3)
+            app.query_one("#commits-table", DataTable).focus()
+            await pilot.press("down", "up")
+            await pilot.pause(0.5)
+            assert app.selected_commit
+            await pilot.press("v")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.click("#cancel")
+            await pilot.pause(0.3)
+            await pilot.press("y")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.click("#confirm")  # cherry-picking HEAD onto itself fails cleanly
+            await pilot.pause(1.5)
+            assert not isinstance(app.screen, ConfirmModal)
+
+    asyncio.run(scenario())
