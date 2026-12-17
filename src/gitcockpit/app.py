@@ -26,6 +26,9 @@ from .git import AsyncGitHelper
 from .issues import LocalIssueStore
 from .modals import CommitModal, ConfirmDeleteBranchModal, NewBranchModal, NewIssueModal
 
+from .namib_night import use_namib_night
+
+
 MAX_PREVIEW_LINES = 800
 
 
@@ -154,10 +157,15 @@ class GitRepoBrowserApp(App):
                 yield RichLog(id="detail-view", wrap=False, highlight=True, markup=False)
         yield Footer()
 
+    def _load_themes(self):
+        use_namib_night(self)
+
     def on_mount(self) -> None:
         self._setup_tables()
         self._apply_issue_tab_visibility()
         self.refresh_all_data()
+
+        self._load_themes()
 
     def _setup_tables(self) -> None:
         self.query_one("#commits-table", DataTable).add_columns("Hash", "Author", "When", "Subject")
