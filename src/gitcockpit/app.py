@@ -1,5 +1,7 @@
 """Main Textual application."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import os
@@ -28,8 +30,8 @@ from textual.widgets import (
     TabPane,
 )
 
-from .git import AsyncGitHelper
-from .issues import LocalIssueStore
+from .git import AsyncGitHelper, RepoContext, StatusEntry, StatusResult
+from .issues import IssueStoreError, LocalIssueStore
 from .modals import (
     CommitModal,
     ConfirmDeleteBranchModal,
@@ -38,23 +40,38 @@ from .modals import (
     NewIssueModal,
     NewStashModal,
     NewTagModal,
+    PushUpstreamModal,
     ResetModal,
     TodoScannerModal,
 )
 from .namib_night import use_namib_night
+from .runner import (
+    MAX_PREVIEW_LINES,
+    ProcessCoordinator,
+    check_runner_available,
+    read_file_preview,
+    truncate_preview_text,
+)
 from .tasks import (
     detect_check_command,
-    detect_tasks,
+    detect_tasks_with_errors,
     draft_commit_message,
+    format_command,
     resolve_llm_command,
 )
 
-MAX_PREVIEW_LINES = 800
 HIDDEN_DIRS = frozenset(
     {".git", "__pycache__", ".venv", "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 )
 FILE_MODES = ("content", "blame", "history")
 PAGE_SIZE = 100
+_STATUS_ACTION_BUTTONS = (
+    "#btn-stage",
+    "#btn-stage-all",
+    "#btn-unstage-all",
+    "#btn-discard",
+    "#btn-commit",
+)
 
 
 class RepoDirectoryTree(DirectoryTree):
@@ -156,6 +173,9 @@ class GitRepoBrowserApp(App):
         self.issues_enabled = enable_issues
         self.commit_limit = commit_limit
 
+        self.repo_available: bool = False
+        self.status_error: str | None = None
+        self.in_progress_ops: set[str] = set()
         self.search_query: str = ""
         self.commits_cache: list[dict[str, str]] = []
         self.branches_cache: list[dict[str, str]] = []
@@ -165,20 +185,30 @@ class GitRepoBrowserApp(App):
         self.selected_file: Path | None = None
         self.file_mode: str = "content"
         self.status_map: dict[str, str] = {}
+        self.status_entries: dict[str, StatusEntry] = {}
         self.selected_status_path: str | None = None
+        self.selected_status_entry: StatusEntry | None = None
         self.stashes_cache: list[dict[str, str]] = []
         self.tags_cache: list[dict[str, str]] = []
         self.selected_tag: str | None = None
         self.selected_stash: str | None = None
         self.gh_issues: list[dict] = []
+        self.local_issues_cache: list[dict] = []
         self.issues_cache: list[dict] = []
+        self.issues_load_error: str | None = None
         self.selected_issue_id: int | None = None
         self.selected_gh_issue_id: int | None = None
         self.search_hits: list[tuple[str, int, str]] = []
         self.selected_search_hit: tuple[str, int] | None = None
         self.tasks_cache: list[dict[str, object]] = []
         self.selected_task_idx: int | None = None
-        self.active_task_proc: asyncio.subprocess.Process | None = None
+
+        self.process_coordinator = ProcessCoordinator()
+        self.trusted_exec_roots: set[str] = set()
+        self._prompted_legacy_paths: set[Path] = set()
+        self._git_op_lock = asyncio.Lock()
+        self._issue_op_lock = asyncio.Lock()
+        self._last_checks_state: tuple[str, tuple[tuple[str, str], ...]] | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -265,8 +295,10 @@ class GitRepoBrowserApp(App):
         self._setup_tables()
         self._apply_issue_tab_visibility()
         self.refresh_all_data()
-
         self._load_themes()
+
+    async def on_unmount(self) -> None:
+        await self.process_coordinator.shutdown()
 
     def _setup_tables(self) -> None:
         self.query_one("#commits-table", DataTable).add_columns("Hash", "Author", "When", "Subject")
@@ -295,18 +327,13 @@ class GitRepoBrowserApp(App):
         lexer: str | None = None,
         highlight_lines: set[int] | None = None,
     ) -> None:
-        lines = content.splitlines()
-        if len(lines) > MAX_PREVIEW_LINES:
-            content = (
-                "\n".join(lines[:MAX_PREVIEW_LINES])
-                + f"\n\n... [Truncated {len(lines) - MAX_PREVIEW_LINES} lines for performance]"
-            )
+        bounded, _ = truncate_preview_text(content, max_lines=MAX_PREVIEW_LINES)
         log = self.query_one("#detail-view", RichLog)
         log.clear()
         if lexer:
             log.write(
                 Syntax(
-                    content,
+                    bounded,
                     lexer,
                     theme="monokai",
                     line_numbers=True,
@@ -314,7 +341,7 @@ class GitRepoBrowserApp(App):
                 )
             )
         else:
-            log.write(Text(content))
+            log.write(Text(bounded))
 
     def _focus_active_tab_widget(self) -> None:
         active = self.query_one("#tabs", TabbedContent).active
@@ -332,6 +359,64 @@ class GitRepoBrowserApp(App):
         selector = target_map.get(active)
         if selector:
             self.query_one(selector).focus()
+
+    # -----------------------------------------------------------------
+    # Visible Row / Selection Invariants
+    # -----------------------------------------------------------------
+
+    def _visible_row_key(self, table_id: str) -> str | None:
+        tbl = self.query_one(table_id, DataTable)
+        if tbl.row_count == 0 or tbl.cursor_row is None:
+            return None
+        if not (0 <= tbl.cursor_row < tbl.row_count):
+            return None
+        key = tbl.ordered_rows[tbl.cursor_row].key.value
+        return key if isinstance(key, str) else None
+
+    def _current_commit_target(self) -> str | None:
+        visible = self._visible_row_key("#commits-table")
+        if self.selected_commit and visible == self.selected_commit:
+            return self.selected_commit
+        return None
+
+    def _current_branch_target(self) -> str | None:
+        visible = self._visible_row_key("#branches-table")
+        if self.selected_branch and visible == self.selected_branch:
+            return self.selected_branch
+        return None
+
+    def _current_status_entry(self) -> StatusEntry | None:
+        visible = self._visible_row_key("#status-table")
+        if visible is None or self.selected_status_entry is None:
+            return None
+        entry = self.status_entries.get(visible)
+        return entry if entry == self.selected_status_entry else None
+
+    def _current_local_issue_id(self) -> int | None:
+        visible = self._visible_row_key("#issues-table")
+        if self.selected_issue_id is not None and visible == f"local:{self.selected_issue_id}":
+            return self.selected_issue_id
+        return None
+
+    def _current_gh_issue_id(self) -> int | None:
+        visible = self._visible_row_key("#issues-table")
+        if (
+            self.selected_gh_issue_id is not None
+            and visible == f"github:{self.selected_gh_issue_id}"
+        ):
+            return self.selected_gh_issue_id
+        return None
+
+    def _set_status_actions_enabled(self, enabled: bool) -> None:
+        for selector in _STATUS_ACTION_BUTTONS:
+            self.query_one(selector, Button).disabled = not enabled
+
+    def _invalidate_checks_badge(self) -> None:
+        self._last_checks_state = None
+        self.query_one("#checks-badge", Static).update("")
+
+    def _status_signature(self) -> tuple[tuple[str, str], ...]:
+        return tuple(sorted((e.path, e.status) for e in self.status_entries.values()))
 
     # -----------------------------------------------------------------
     # Search Bar Handlers
@@ -368,58 +453,184 @@ class GitRepoBrowserApp(App):
     # Async Data Loading & Filtered Rendering
     # -----------------------------------------------------------------
 
-    @work(exclusive=True)
+    def _load_local_issues_sync(self) -> tuple[list[dict], str | None]:
+        try:
+            return self.issue_store.load(), None
+        except IssueStoreError as exc:
+            return [], str(exc)
+
+    def _handle_unavailable_repo(self, ctx: RepoContext) -> None:
+        diagnostic = ctx.error or f"Not a Git repository: {ctx.launch_path}"
+        self.repo_available = False
+        self.status_error = diagnostic
+        self.in_progress_ops = set()
+        self.commits_cache = []
+        self.branches_cache = []
+        self.stashes_cache = []
+        self.tags_cache = []
+        self.tasks_cache = []
+        self.local_issues_cache = []
+        self.issues_load_error = diagnostic
+        self.query_one("#top-bar", Static).update(diagnostic)
+        self._render_commits()
+        self._render_status(StatusResult(ok=False, entries=[], error=diagnostic))
+        self._render_branches()
+        self._render_stashes()
+        self._render_tags()
+        self._render_tasks()
+        self._render_issues()
+        self._invalidate_checks_badge()
+
+    def _sync_files_tree_root(self, worktree_root: Path | None) -> None:
+        if worktree_root is None:
+            return
+        tree = self.query_one("#files-tree", RepoDirectoryTree)
+        if tree.path != worktree_root:
+            tree.path = worktree_root
+
+    def _maybe_prompt_legacy_migration(self, legacy_paths: list[Path]) -> None:
+        if not self.issues_enabled:
+            return
+        for legacy in legacy_paths:
+            if legacy in self._prompted_legacy_paths:
+                continue
+            self._prompted_legacy_paths.add(legacy)
+
+            def on_confirm(ok: bool | None, path: Path = legacy) -> None:
+                if ok:
+                    self._run_issue_mutation(
+                        f"Migrated issues from {path.name}",
+                        lambda: self._migrate_and_load(path),
+                    )
+
+            self.push_screen(
+                ConfirmModal(
+                    "Migrate legacy local issues?",
+                    (
+                        f"Found working-tree notes at:\n{legacy}\n\n"
+                        f"Move them into Git metadata ({self.issue_store.store_path}) "
+                        "so Stage All cannot commit them?"
+                    ),
+                    "Migrate",
+                ),
+                on_confirm,
+            )
+            break
+
+    def _migrate_and_load(self, legacy_path: Path) -> tuple[list[dict], str]:
+        count = self.issue_store.migrate_legacy_file(legacy_path)
+        return self.issue_store.load(), f"Migrated {count} local issue(s) into Git metadata."
+
+    @work(exclusive=True, group="refresh")
     async def refresh_all_data(self) -> None:
-        if not await self.git.is_git_repo():
-            self.query_one("#top-bar", Static).update(f"Not a Git repository: {self.git.repo_path}")
+        ctx = await self.git.resolve_context()
+        self.issue_store.configure(git_dir=ctx.git_dir, worktree_root=ctx.worktree_root)
+        if not ctx.is_work_tree:
+            self._handle_unavailable_repo(ctx)
             return
 
+        self.repo_available = True
+        self._sync_files_tree_root(ctx.worktree_root)
         (
-            (repo_name, branch, commits, status_files, branches),
+            (repo_name, branch, head_hash, in_progress),
+            (commits, status_result, branches),
             (stashes, tags),
+            (tasks, task_warnings),
+            (local_issues, issue_err),
         ) = await asyncio.gather(
             asyncio.gather(
                 self.git.get_repo_name(),
                 self.git.get_current_branch(),
+                self.git.get_head_hash(),
+                self.git.get_in_progress_ops(),
+            ),
+            asyncio.gather(
                 self.git.get_commits(max(self.commit_limit, len(self.commits_cache))),
-                self.git.get_status_files(),
+                self.git.get_status_result(),
                 self.git.get_branches(),
             ),
             asyncio.gather(self.git.get_stashes(), self.git.get_tags()),
+            asyncio.to_thread(detect_tasks_with_errors, self.git.repo_path),
+            asyncio.to_thread(self._load_local_issues_sync),
         )
+
         self.current_branch = branch
+        self.in_progress_ops = in_progress
         self.tags_cache = tags
         self.stashes_cache = stashes
         self.commits_cache = commits
         self.branches_cache = branches
+        self.tasks_cache = tasks
+        self.local_issues_cache = local_issues
+        self.issues_load_error = issue_err
 
+        self._update_checks_validity(head_hash, status_result)
+        self._update_top_bar(repo_name, branch, branches)
+        self._render_all_tabs(status_result)
+        self._notify_refresh_warnings(task_warnings, issue_err)
+        self._maybe_prompt_legacy_migration(self.issue_store.find_legacy_paths(ctx.launch_path))
+
+    def _update_checks_validity(self, head_hash: str, status_result: StatusResult) -> None:
+        sig = tuple(sorted((e.path, e.status) for e in status_result.entries))
+        if self._last_checks_state is not None and (
+            not status_result.ok or self._last_checks_state != (head_hash, sig)
+        ):
+            self._invalidate_checks_badge()
+
+    def _update_top_bar(self, repo_name: str, branch: str, branches: list[dict[str, str]]) -> None:
         issue_badge = "ON" if self.issues_enabled else "OFF"
         sync = next((b["sync"] for b in branches if b["current"] and b["sync"]), "")
         sync_badge = f" [{sync}]" if sync else ""
+        op_badge = (
+            f"  |  IN PROGRESS: {', '.join(sorted(self.in_progress_ops))}"
+            if self.in_progress_ops
+            else ""
+        )
         self.query_one("#top-bar", Static).update(
-            f"Repo: {repo_name}  |  Branch: {branch}{sync_badge}  |  Issues: {issue_badge} "
-            "('/' to search)"
+            f"Repo: {repo_name}  |  Branch: {branch}{sync_badge}  |  Issues: {issue_badge}"
+            f"{op_badge} ('/' to search)"
         )
 
+    def _render_all_tabs(self, status_result: StatusResult) -> None:
         self._render_commits()
-
-        status_tbl = self.query_one("#status-table", DataTable)
-        status_tbl.clear()
-        self.status_map.clear()
-        self.selected_status_path = None
-        if status_files:
-            for f in status_files:
-                self.status_map[f["path"]] = f["status"]
-                status_tbl.add_row(f["status"], f["path"], key=f["path"])
-        else:
-            status_tbl.add_row("--", "Working tree clean")
-
+        self._render_status(status_result)
         self._render_branches()
         self._render_stashes()
         self._render_tags()
-        self.tasks_cache = await asyncio.to_thread(detect_tasks, self.git.repo_path)
         self._render_tasks()
         self._render_issues()
+
+    def _notify_refresh_warnings(self, task_warnings: list[str], issue_err: str | None) -> None:
+        for warn in task_warnings:
+            self.notify(f"Task discovery warning ({warn})", severity="warning")
+        if issue_err and self.issues_enabled:
+            self.notify(f"Local issues error: {issue_err}", severity="error")
+
+    def _render_status(self, result: StatusResult) -> None:
+        status_tbl = self.query_one("#status-table", DataTable)
+        status_tbl.clear()
+        self.status_map.clear()
+        self.status_entries.clear()
+        self.selected_status_path = None
+        self.selected_status_entry = None
+
+        if not result.ok:
+            self.status_error = result.error
+            self._set_status_actions_enabled(False)
+            status_tbl.add_row("ERR", f"Status unavailable: {result.error}")
+            return
+
+        self.status_error = None
+        self._set_status_actions_enabled(True)
+        if not result.entries:
+            status_tbl.add_row("--", "Working tree clean")
+            return
+
+        for idx, entry in enumerate(result.entries):
+            row_key = str(idx)
+            self.status_entries[row_key] = entry
+            self.status_map[entry.path] = entry.status
+            status_tbl.add_row(entry.status, entry.display_path, key=row_key)
 
     def _render_tasks(self) -> None:
         tbl = self.query_one("#tasks-table", DataTable)
@@ -427,7 +638,7 @@ class GitRepoBrowserApp(App):
         self.selected_task_idx = None
         for idx, task in enumerate(self.tasks_cache):
             cmd = task["cmd"]
-            cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+            cmd_str = " ".join(str(part) for part in cmd) if isinstance(cmd, list) else str(cmd)
             tbl.add_row(str(task["source"]), str(task["name"]), cmd_str, key=str(idx))
 
     def _render_tags(self) -> None:
@@ -447,15 +658,18 @@ class GitRepoBrowserApp(App):
     def _render_commits(self) -> None:
         commits_tbl = self.query_one("#commits-table", DataTable)
         commits_tbl.clear()
+        self.selected_commit = None
         q = self.search_query
         for c in self.commits_cache:
             if (
                 not q
                 or q in c["hash"].lower()
+                or q in c.get("full_hash", "").lower()
                 or q in c["author"].lower()
                 or q in c["subject"].lower()
             ):
-                commits_tbl.add_row(c["hash"], c["author"], c["date"], c["subject"], key=c["hash"])
+                key = c.get("full_hash") or c["hash"]
+                commits_tbl.add_row(c["hash"], c["author"], c["date"], c["subject"], key=key)
 
     def _render_branches(self) -> None:
         branches_tbl = self.query_one("#branches-table", DataTable)
@@ -475,10 +689,11 @@ class GitRepoBrowserApp(App):
                 )
 
     def _render_issues(self) -> None:
-        local = self.issue_store.load()
-        self.issues_cache = local + self.gh_issues
+        self.issues_cache = self.local_issues_cache + self.gh_issues
         issues_tbl = self.query_one("#issues-table", DataTable)
         issues_tbl.clear()
+        self.selected_issue_id = None
+        self.selected_gh_issue_id = None
         q = self.search_query
         for item in self.issues_cache:
             haystack = (
@@ -503,7 +718,7 @@ class GitRepoBrowserApp(App):
     @on(DataTable.RowHighlighted, "#commits-table")
     @work(exclusive=True, group="detail")
     async def on_commit_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if event.row_key and event.row_key.value:
+        if event.row_key and isinstance(event.row_key.value, str) and event.row_key.value:
             self.selected_commit = event.row_key.value
             diff_text = await self.git.get_commit_diff(event.row_key.value)
             self._show_detail(diff_text, lexer="diff")
@@ -513,17 +728,26 @@ class GitRepoBrowserApp(App):
     @on(DataTable.RowHighlighted, "#status-table")
     @work(exclusive=True, group="detail")
     async def on_status_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if event.row_key and event.row_key.value:
-            self.selected_status_path = event.row_key.value
-            diff_text = await self.git.get_file_diff(event.row_key.value)
-            self._show_detail(diff_text, lexer="diff")
-        else:
+        key = event.row_key.value if event.row_key else None
+        entry = self.status_entries.get(key) if isinstance(key, str) else None
+        if entry is None:
             self.selected_status_path = None
+            self.selected_status_entry = None
+            return
+        self.selected_status_entry = entry
+        self.selected_status_path = entry.path
+        if not entry.actionable:
+            self._show_detail(
+                f"Path contains non-UTF-8 bytes and cannot be previewed:\n{entry.display_path}"
+            )
+            return
+        diff_text = await self.git.get_file_diff(entry.path, orig_path=entry.orig_path)
+        self._show_detail(diff_text, lexer="diff")
 
     @on(DataTable.RowHighlighted, "#branches-table")
     @work(exclusive=True, group="detail")
     async def on_branch_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if event.row_key and event.row_key.value:
+        if event.row_key and isinstance(event.row_key.value, str) and event.row_key.value:
             self.selected_branch = event.row_key.value
             _, out = await self.git.run_git("log", "-n", "15", "--oneline", event.row_key.value)
             self._show_detail(f"Recent commits on {event.row_key.value}:\n\n{out}")
@@ -533,7 +757,7 @@ class GitRepoBrowserApp(App):
     @on(DataTable.RowHighlighted, "#tags-table")
     @work(exclusive=True, group="detail")
     async def on_tag_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if event.row_key and event.row_key.value:
+        if event.row_key and isinstance(event.row_key.value, str) and event.row_key.value:
             self.selected_tag = event.row_key.value
             self._show_detail(await self.git.show_tag(event.row_key.value), lexer="diff")
         else:
@@ -542,7 +766,7 @@ class GitRepoBrowserApp(App):
     @on(DataTable.RowHighlighted, "#stashes-table")
     @work(exclusive=True, group="detail")
     async def on_stash_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if event.row_key and event.row_key.value:
+        if event.row_key and isinstance(event.row_key.value, str) and event.row_key.value:
             self.selected_stash = event.row_key.value
             self._show_detail(await self.git.stash_show(event.row_key.value), lexer="diff")
         else:
@@ -550,7 +774,7 @@ class GitRepoBrowserApp(App):
 
     @on(DataTable.RowSelected, "#branches-table")
     def on_branch_selected(self, event: DataTable.RowSelected) -> None:
-        if event.row_key and event.row_key.value:
+        if event.row_key and isinstance(event.row_key.value, str) and event.row_key.value:
             self._switch_branch_worker(event.row_key.value)
 
     @on(DirectoryTree.FileSelected, "#files-tree")
@@ -569,17 +793,20 @@ class GitRepoBrowserApp(App):
             self._show_detail(await self.git.get_file_history(str(path)), lexer="diff")
         else:
             try:
-                content = await asyncio.to_thread(
-                    path.read_text, encoding="utf-8", errors="replace"
-                )
-                lexer = Syntax.guess_lexer(str(path), code=content)
-                self._show_detail(content, lexer=lexer)
-            except Exception as e:
-                self._show_detail(f"Could not read {path}:\n{e}")
+                preview = await asyncio.to_thread(read_file_preview, path)
+                if preview.is_binary:
+                    self._show_detail(preview.text)
+                    return
+                lexer = Syntax.guess_lexer(str(path), code=preview.text)
+                self._show_detail(preview.text, lexer=lexer)
+            except Exception as exc:
+                self._show_detail(f"Could not read {path}:\n{exc}")
 
     @on(DataTable.RowHighlighted, "#issues-table")
     def on_issue_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if not event.row_key or not event.row_key.value:
+        if not event.row_key or not isinstance(event.row_key.value, str) or not event.row_key.value:
+            self.selected_issue_id = None
+            self.selected_gh_issue_id = None
             return
         source, raw_id = event.row_key.value.split(":", 1)
         issue_id = int(raw_id)
@@ -598,7 +825,7 @@ class GitRepoBrowserApp(App):
                 break
 
     # -----------------------------------------------------------------
-    # Actions & Interactive Git Commands
+    # Actions & Serialized Interactive Git Commands
     # -----------------------------------------------------------------
 
     def action_refresh_all(self) -> None:
@@ -606,20 +833,18 @@ class GitRepoBrowserApp(App):
         self.notify("Repository refreshed.")
 
     def action_new_branch(self) -> None:
+        if not self.repo_available:
+            return
+
         def on_modal_close(branch_name: str | None) -> None:
             if branch_name:
-                self._create_branch_worker(branch_name)
+                self._git_op_worker(
+                    f"Create branch {branch_name}",
+                    lambda: self.git.create_branch(branch_name),
+                    success_msg=f"Created and switched to '{branch_name}'.",
+                )
 
         self.push_screen(NewBranchModal(), on_modal_close)
-
-    @work(exclusive=True, group="git_ops")
-    async def _create_branch_worker(self, branch_name: str) -> None:
-        ok, out = await self.git.create_branch(branch_name)
-        if ok:
-            self.notify(f"Created and switched to '{branch_name}'.")
-            self.refresh_all_data()
-        else:
-            self.notify(f"Create branch failed: {out}", severity="error")
 
     def action_delete_branch(self) -> None:
         tabs = self.query_one("#tabs", TabbedContent)
@@ -628,122 +853,166 @@ class GitRepoBrowserApp(App):
             return
         if tabs.active != "tab-branches":
             return
-        if not self.selected_branch:
+        target = self._current_branch_target()
+        if not target:
             self.notify("Select a branch to delete first.", severity="warning")
             return
-        if self.selected_branch == self.current_branch:
+        if target == self.current_branch:
             self.notify("Cannot delete the currently checked-out branch.", severity="error")
             return
-        if self.selected_branch.startswith("origin/"):
+        if target.startswith("origin/"):
             self.notify("Remote branches cannot be deleted locally.", severity="warning")
             return
 
-        target = self.selected_branch
-
         def on_confirm(mode: str | None) -> None:
             if mode in ("soft", "force"):
-                self._delete_branch_worker(target, force=(mode == "force"))
+                force = mode == "force"
+                self._git_op_worker(
+                    f"Delete branch {target}",
+                    lambda: self.git.delete_branch(target, force=force),
+                    success_msg=f"Deleted branch '{target}'.",
+                )
 
         self.push_screen(ConfirmDeleteBranchModal(target), on_confirm)
 
-    @work(exclusive=True, group="git_ops")
-    async def _delete_branch_worker(self, branch_name: str, force: bool = False) -> None:
-        ok, out = await self.git.delete_branch(branch_name, force=force)
-        if ok:
-            self.notify(f"Deleted branch '{branch_name}'.")
-            self.refresh_all_data()
-        else:
-            self.notify(f"Delete failed: {out}", severity="error")
-
-    @work(exclusive=True, group="git_ops")
+    @work(group="git_ops")
     async def _switch_branch_worker(self, branch_name: str) -> None:
-        if branch_name == self.current_branch:
-            self.notify(f"Already on branch '{branch_name}'.")
-            return
-        self.notify(f"Switching to '{branch_name}'...")
-        ok, out = await self.git.switch_branch(branch_name)
-        if ok:
-            self.notify(f"Switched to '{branch_name}'.")
+        async with self._git_op_lock:
+            if branch_name == self.current_branch:
+                self.notify(f"Already on branch '{branch_name}'.")
+                return
+            self.notify(f"Switching to '{branch_name}'...")
+            ok, out = await self.git.switch_branch(branch_name)
+            self._invalidate_checks_badge()
+            if ok:
+                self.notify(f"Switched to '{branch_name}'.")
+            else:
+                self.notify(f"Switch failed: {out}", severity="error")
             self.refresh_all_data()
-        else:
-            self.notify(f"Switch failed: {out}", severity="error")
 
-    @work(exclusive=True, group="git_ops")
+    @work(group="git_ops")
     async def action_git_pull(self) -> None:
-        self.notify("Running git pull...")
-        ok, out = await self.git.pull()
-        if ok:
-            summary = out.splitlines()[-1] if out else "Up to date."
-            self.notify(f"Pull complete: {summary}")
-            self.refresh_all_data()
-        else:
-            self.notify(f"Pull failed: {out}", severity="error")
-
-    @work(exclusive=True, group="git_ops")
-    async def action_git_push(self) -> None:
-        self.notify("Running git push...")
-        ok, out = await self.git.push()
-        if ok:
-            self.notify("Push complete.")
-            self.refresh_all_data()
-        else:
-            self.notify(f"Push failed: {out}", severity="error")
-
-    @work(exclusive=True, group="git_ops")
-    async def action_toggle_stage(self) -> None:
-        tabs = self.query_one("#tabs", TabbedContent)
-        if tabs.active != "tab-status":
+        if not self.repo_available:
             return
-        if not self.selected_status_path or self.selected_status_path not in self.status_map:
+        async with self._git_op_lock:
+            self.notify("Running git pull...")
+            ok, out = await self.git.pull()
+            self._invalidate_checks_badge()
+            if ok:
+                summary = out.splitlines()[-1] if out else "Up to date."
+                self.notify(f"Pull complete: {summary}")
+            else:
+                self.notify(f"Pull failed: {out}", severity="error")
+            self.refresh_all_data()
+
+    @work(group="git_ops")
+    async def action_git_push(self) -> None:
+        if not self.repo_available:
+            return
+        async with self._git_op_lock:
+            self.notify("Running git push...")
+            ok, out = await self.git.push()
+            if ok:
+                self.notify("Push complete.")
+                self.refresh_all_data()
+                return
+            if "no upstream branch" in out.lower():
+                branch = await self.git.get_current_branch()
+                remotes = await self.git.get_remotes()
+                if branch and not branch.startswith("HEAD") and remotes:
+                    self._prompt_push_upstream(branch, remotes)
+                    return
+            self.notify(f"Push failed: {out}", severity="error")
+            self.refresh_all_data()
+
+    def _prompt_push_upstream(self, branch: str, remotes: list[str]) -> None:
+        def on_selected(remote: str | None) -> None:
+            if remote:
+                self._git_op_worker(
+                    f"Push {remote}/{branch}",
+                    lambda: self.git.push_set_upstream(remote, branch),
+                    success_msg=f"Pushed '{branch}' and set upstream to '{remote}/{branch}'.",
+                )
+            else:
+                self.notify("Push cancelled.")
+
+        self.push_screen(PushUpstreamModal(branch, remotes), on_selected)
+
+    @work(group="git_ops")
+    async def action_toggle_stage(self) -> None:
+        if not self._on_tab("tab-status"):
+            return
+        if not self.repo_available or self.status_error is not None:
+            self.notify("Status is unavailable.", severity="error")
+            return
+        entry = self._current_status_entry()
+        if entry is None:
             self.notify("Select a changed file in the Status tab first.", severity="warning")
             return
-        code = self.status_map[self.selected_status_path]
-        ok, msg = await self.git.toggle_stage(code, self.selected_status_path)
-        self.notify(msg, severity="information" if ok else "error")
-        self.refresh_all_data()
+        if not entry.actionable:
+            self.notify(f"Cannot stage non-UTF-8 path: {entry.display_path}", severity="error")
+            return
+        async with self._git_op_lock:
+            ok, msg = await self.git.toggle_stage(
+                entry.status, entry.path, orig_path=entry.orig_path
+            )
+            self._invalidate_checks_badge()
+            self.notify(msg, severity="information" if ok else "error")
+            self.refresh_all_data()
 
     async def action_open_commit(self) -> None:
+        if not self.repo_available or self.status_error is not None:
+            self.notify(
+                "Commit is unavailable while repository status is invalid.", severity="error"
+            )
+            return
         last = await self.git.get_last_commit_message()
         llm_cmd = resolve_llm_command()
 
         ai_drafter: Callable[[], Awaitable[tuple[bool, str]]] | None = None
+        ai_tool_label: str | None = None
         if llm_cmd is not None:
             cmd = llm_cmd
+            ai_tool_label = format_command(cmd)
 
             async def _draft() -> tuple[bool, str]:
-                _, diff = await self.git.run_git("diff", "--cached")
+                ok, diff, _ = await self.git.get_staged_diff()
+                if not ok:
+                    return False, f"Could not read staged diff: {diff}"
                 return await draft_commit_message(diff, cmd, self.git.repo_path)
 
             ai_drafter = _draft
 
         def on_commit_close(result: tuple[str, bool] | None) -> None:
             if result:
-                self._perform_commit(*result)
+                msg, amend = result
+                self._git_op_worker(
+                    "Commit",
+                    lambda: self.git.commit(msg, amend=amend),
+                    success_msg="Commit amended." if amend else "Commit created.",
+                )
 
         self.push_screen(
-            CommitModal(last, ai_drafter=ai_drafter),
+            CommitModal(last, ai_drafter=ai_drafter, ai_tool_label=ai_tool_label),
             on_commit_close,
         )
 
-    @work(exclusive=True, group="git_ops")
-    async def _perform_commit(self, message: str, amend: bool = False) -> None:
-        ok, out = await self.git.commit(message, amend=amend)
-        if ok:
-            self.notify("Commit amended." if amend else "Commit created.")
-            self.refresh_all_data()
-        else:
-            self.notify(f"Commit failed: {out}", severity="error")
-
-    @work(exclusive=True, group="git_ops")
+    @work(group="git_ops")
     async def _git_op_worker(
-        self, label: str, op: Callable[[], Awaitable[tuple[bool, str]]]
+        self,
+        label: str,
+        op: Callable[[], Awaitable[tuple[bool, str]]],
+        *,
+        success_msg: str | None = None,
     ) -> None:
-        ok, out = await op()
-        if ok:
-            self.notify(f"{label} complete.")
+        async with self._git_op_lock:
+            ok, out = await op()
+            self._invalidate_checks_badge()
+            if ok:
+                self.notify(success_msg or f"{label} complete.")
+            else:
+                self.notify(f"{label} failed: {out}", severity="error")
             self.refresh_all_data()
-        else:
-            self.notify(f"{label} failed: {out}", severity="error")
 
     def _on_tab(self, tab_id: str) -> bool:
         return self.query_one("#tabs", TabbedContent).active == tab_id
@@ -762,17 +1031,18 @@ class GitRepoBrowserApp(App):
     ) -> None:
         if not self._on_tab("tab-commits"):
             return
-        target = self.selected_commit
+        target = self._current_commit_target()
         if not target:
             self.notify("Select a commit first.", severity="warning")
             return
+        short = target[:7]
 
         def on_confirm(ok: bool | None) -> None:
             if ok:
-                self._git_op_worker(f"{verb} {target}", lambda: op(target))
+                self._git_op_worker(f"{verb} {short}", lambda: op(target))
 
         self.push_screen(
-            ConfirmModal(f"{verb} commit {target}?", "Applies on the current branch.", verb),
+            ConfirmModal(f"{verb} commit {short}?", "Applies on the current branch.", verb),
             on_confirm,
         )
 
@@ -783,7 +1053,7 @@ class GitRepoBrowserApp(App):
         self._confirm_commit_op("Revert", self.git.revert)
 
     def action_load_more(self) -> None:
-        if self._on_tab("tab-commits"):
+        if self._on_tab("tab-commits") and self.repo_available:
             self._load_more_commits()
 
     @work(exclusive=True, group="commits_page")
@@ -799,46 +1069,64 @@ class GitRepoBrowserApp(App):
     def action_reset_commit(self) -> None:
         if not self._on_tab("tab-commits"):
             return
-        target = self.selected_commit
+        target = self._current_commit_target()
         if not target:
             self.notify("Select a commit first.", severity="warning")
             return
+        short = target[:7]
 
         def on_mode(mode: str | None) -> None:
             if mode:
                 self._git_op_worker(
-                    f"Reset --{mode} to {target}", lambda: self.git.reset(mode, target)
+                    f"Reset --{mode} to {short}", lambda: self.git.reset(mode, target)
                 )
 
-        self.push_screen(ResetModal(target), on_mode)
+        self.push_screen(ResetModal(short), on_mode)
 
-    def _confirm_branch_op(
-        self, verb: str, op: Callable[[str], Awaitable[tuple[bool, str]]]
-    ) -> None:
+    def _confirm_branch_op(self, verb: str) -> None:
         if not self._on_tab("tab-branches"):
             return
-        target = self.selected_branch
+        target = self._current_branch_target()
         if not target:
             self.notify("Select a branch first.", severity="warning")
             return
-        if target == self.current_branch:
+        expected_head = self.current_branch
+        if target == expected_head:
             self.notify(f"Cannot {verb.lower()} a branch into itself.", severity="error")
             return
 
+        if verb == "Rebase":
+            title = f"Rebase '{expected_head}' onto '{target}'?"
+            detail = (
+                f"Replay current branch '{expected_head}' onto '{target}'? "
+                f"This rewrites '{expected_head}'."
+            )
+
+            def op() -> Awaitable[tuple[bool, str]]:
+                return self.git.rebase(target, expected_head=expected_head)
+        else:
+            title = f"Merge '{target}' into '{expected_head}'?"
+            detail = f"Merge '{target}' into current branch '{expected_head}'."
+
+            def op() -> Awaitable[tuple[bool, str]]:
+                return self.git.merge(target, expected_head=expected_head)
+
         def on_confirm(ok: bool | None) -> None:
             if ok:
-                self._git_op_worker(f"{verb} {target}", lambda: op(target))
+                self._git_op_worker(f"{verb} {target}", op)
 
-        detail = f"{verb} '{target}' into '{self.current_branch}'. Conflicts abort the operation."
-        self.push_screen(ConfirmModal(f"{verb} {target}?", detail, verb), on_confirm)
+        self.push_screen(ConfirmModal(title, detail, verb), on_confirm)
 
     def action_merge_branch(self) -> None:
-        self._confirm_branch_op("Merge", self.git.merge)
+        self._confirm_branch_op("Merge")
 
     def action_rebase_branch(self) -> None:
-        self._confirm_branch_op("Rebase", self.git.rebase)
+        self._confirm_branch_op("Rebase")
 
     def action_new_tag(self) -> None:
+        if not self.repo_available:
+            return
+
         def on_close(result: dict[str, str] | None) -> None:
             if result:
                 name, message = result["name"], result["message"]
@@ -902,15 +1190,15 @@ class GitRepoBrowserApp(App):
         self._push_tag()
 
     def action_stage_all(self) -> None:
-        if self._on_tab("tab-status"):
+        if self._on_tab("tab-status") and self.repo_available and self.status_error is None:
             self._git_op_worker("Stage all", self.git.stage_all)
 
     def action_unstage_all(self) -> None:
-        if self._on_tab("tab-status"):
+        if self._on_tab("tab-status") and self.repo_available and self.status_error is None:
             self._git_op_worker("Unstage all", self.git.unstage_all)
 
     def action_git_fetch(self) -> None:
-        if self._on_tab("tab-branches"):
+        if self._on_tab("tab-branches") and self.repo_available:
             self.notify("Running git fetch...")
             self._git_op_worker("Fetch", self.git.fetch)
 
@@ -920,26 +1208,40 @@ class GitRepoBrowserApp(App):
             return
         if not self._on_tab("tab-status"):
             return
-        path = self.selected_status_path
-        if not path or path not in self.status_map:
+        if not self.repo_available or self.status_error is not None:
+            self.notify("Status is unavailable.", severity="error")
+            return
+        entry = self._current_status_entry()
+        if entry is None:
             self.notify("Select a changed file in the Status tab first.", severity="warning")
             return
-        code = self.status_map[path]
+        if not entry.actionable:
+            self.notify(f"Cannot discard non-UTF-8 path: {entry.display_path}", severity="error")
+            return
+        if entry.is_dir or (Path(self.git.repo_path) / entry.path).is_dir():
+            self.notify(f"Refusing to discard directory '{entry.path}'.", severity="error")
+            return
         detail = (
             "The untracked file will be deleted."
-            if code == "??"
+            if entry.status == "??"
             else "Unstaged changes will be lost."
         )
 
         def on_confirm(ok: bool | None) -> None:
             if ok:
-                self._git_op_worker(f"Discard {path}", lambda: self.git.discard(code, path))
+                self._git_op_worker(
+                    f"Discard {entry.path}",
+                    lambda: self.git.discard(entry.status, entry.path),
+                )
 
         self.push_screen(
-            ConfirmModal(f"Discard changes to '{path}'?", detail, "Discard"), on_confirm
+            ConfirmModal(f"Discard changes to '{entry.path}'?", detail, "Discard"), on_confirm
         )
 
     def action_stash_push(self) -> None:
+        if not self.repo_available:
+            return
+
         def on_close(message: str | None) -> None:
             if message is not None:
                 self._git_op_worker("Stash", lambda: self.git.stash_push(message))
@@ -965,6 +1267,62 @@ class GitRepoBrowserApp(App):
 
         self.push_screen(ConfirmModal(f"Drop {ref}?", "This cannot be undone.", "Drop"), on_confirm)
 
+    # -----------------------------------------------------------------
+    # Issue Tracking (Async Serialized Store + In-Memory Filter)
+    # -----------------------------------------------------------------
+
+    @work(group="issue_ops")
+    async def _run_issue_mutation(
+        self,
+        op: Callable[[], tuple[list[dict], str]],
+    ) -> None:
+        async with self._issue_op_lock:
+            try:
+                snapshot, message = await asyncio.to_thread(op)
+            except IssueStoreError as exc:
+                self.notify(f"Local issue operation failed: {exc}", severity="error")
+                return
+            self.local_issues_cache = snapshot
+            self.issues_load_error = None
+            self._render_issues()
+            self.notify(message)
+
+    def _op_add_issue(self, title: str, body: str, label: str) -> tuple[list[dict], str]:
+        self.issue_store.add_issue(title, body, label)
+        return self.issue_store.load(), f"Created issue: {title}"
+
+    def _op_toggle_issue(self, issue_id: int) -> tuple[list[dict], str]:
+        self.issue_store.toggle_status(issue_id)
+        return self.issue_store.load(), f"Toggled status for local issue #{issue_id}."
+
+    def _op_update_issue(
+        self, issue_id: int, title: str, body: str, label: str
+    ) -> tuple[list[dict], str]:
+        self.issue_store.update_issue(issue_id, title, body, label)
+        return self.issue_store.load(), f"Updated local issue #{issue_id}."
+
+    def _op_delete_issue(self, issue_id: int) -> tuple[list[dict], str]:
+        self.issue_store.delete_issue(issue_id)
+        return self.issue_store.load(), f"Deleted local issue #{issue_id}."
+
+    def _require_writable_issues(self) -> bool:
+        if not self.issues_enabled:
+            self.notify("Enable the Issue Tracker first (press 'i').", severity="warning")
+            return False
+        if not self.issue_store.is_available:
+            self.notify(
+                "Local issues are disabled outside a Git working tree.",
+                severity="error",
+            )
+            return False
+        if self.issues_load_error is not None:
+            self.notify(
+                f"Local issue store is unreadable ({self.issues_load_error}); writes disabled.",
+                severity="error",
+            )
+            return False
+        return True
+
     def action_toggle_issues(self) -> None:
         self.issues_enabled = not self.issues_enabled
         self._apply_issue_tab_visibility()
@@ -972,25 +1330,25 @@ class GitRepoBrowserApp(App):
         self.notify(f"Issue tracker {'enabled' if self.issues_enabled else 'hidden'}.")
 
     def action_new_issue(self) -> None:
-        if not self.issues_enabled:
-            self.notify("Enable the Issue Tracker first (press 'i').", severity="warning")
+        if not self._require_writable_issues():
             return
 
         def on_modal_close(result: dict[str, str] | None) -> None:
             if result:
-                self.issue_store.add_issue(result["title"], result["body"], result["label"])
-                self._render_issues()
-                self.notify(f"Created issue: {result['title']}")
+                self._run_issue_mutation(
+                    lambda: self._op_add_issue(result["title"], result["body"], result["label"])
+                )
 
         self.push_screen(NewIssueModal(), on_modal_close)
 
     def action_toggle_issue_state(self) -> None:
-        if self.selected_issue_id is None:
+        if not self._require_writable_issues():
+            return
+        issue_id = self._current_local_issue_id()
+        if issue_id is None:
             self.notify("Select a local issue first.", severity="warning")
             return
-        self.issue_store.toggle_status(self.selected_issue_id)
-        self._render_issues()
-        self.notify(f"Toggled status for local issue #{self.selected_issue_id}.")
+        self._run_issue_mutation(lambda: self._op_toggle_issue(issue_id))
 
     @on(Input.Submitted, "#repo-search-input")
     @work(exclusive=True, group="search")
@@ -999,11 +1357,17 @@ class GitRepoBrowserApp(App):
         tbl = self.query_one("#repo-search-table", DataTable)
         tbl.clear()
         self.selected_search_hit = None
-        self.search_hits = await self.git.search_repo(query)
+        res = await self.git.search_repo_result(query)
+        self.search_hits = res.hits
         for idx, (path, line_num, text) in enumerate(self.search_hits):
             tbl.add_row(path, str(line_num), text, key=str(idx))
         if self.search_hits:
             tbl.focus()
+            if res.truncated:
+                self.notify(
+                    f"Showing first {len(self.search_hits)} matches (truncated).",
+                    severity="warning",
+                )
         elif query:
             self.notify(f"No matches for '{query}'.")
 
@@ -1017,13 +1381,14 @@ class GitRepoBrowserApp(App):
         self.selected_search_hit = (rel_path, line_num)
         full_path = Path(self.git.repo_path) / rel_path
         try:
-            content = await asyncio.to_thread(
-                full_path.read_text, encoding="utf-8", errors="replace"
-            )
-            lexer = Syntax.guess_lexer(str(full_path), code=content)
-            self._show_detail(content, lexer=lexer, highlight_lines={line_num})
-        except Exception as e:
-            self._show_detail(f"Could not read {rel_path}:\n{e}")
+            preview = await asyncio.to_thread(read_file_preview, full_path)
+            if preview.is_binary:
+                self._show_detail(preview.text)
+                return
+            lexer = Syntax.guess_lexer(str(full_path), code=preview.text)
+            self._show_detail(preview.text, lexer=lexer, highlight_lines={line_num})
+        except Exception as exc:
+            self._show_detail(f"Could not read {rel_path}:\n{exc}")
 
     def action_edit_issue(self) -> None:
         if any(self._on_tab(t) for t in ("tab-files", "tab-status", "tab-search")):
@@ -1033,10 +1398,12 @@ class GitRepoBrowserApp(App):
             self._edit_selected_issue()
 
     def _edit_selected_issue(self) -> None:
-        if self.selected_issue_id is None:
+        if not self._require_writable_issues():
+            return
+        issue_id = self._current_local_issue_id()
+        if issue_id is None:
             self.notify("Select a local issue first.", severity="warning")
             return
-        issue_id = self.selected_issue_id
         target = next(
             (i for i in self.issues_cache if i["source"] == "local" and i["id"] == issue_id),
             None,
@@ -1046,28 +1413,27 @@ class GitRepoBrowserApp(App):
 
         def on_modal_close(result: dict[str, str] | None) -> None:
             if result:
-                self.issue_store.update_issue(
-                    issue_id, result["title"], result["body"], result["label"]
+                self._run_issue_mutation(
+                    lambda: self._op_update_issue(
+                        issue_id, result["title"], result["body"], result["label"]
+                    )
                 )
-                self._render_issues()
-                self.notify(f"Updated local issue #{issue_id}.")
 
         self.push_screen(NewIssueModal(target), on_modal_close)
 
     def action_delete_issue(self) -> None:
         if not self.issues_enabled or not self._on_tab("tab-issues"):
             return
-        if self.selected_issue_id is None:
+        if not self._require_writable_issues():
+            return
+        issue_id = self._current_local_issue_id()
+        if issue_id is None:
             self.notify("Select a local issue first.", severity="warning")
             return
-        issue_id = self.selected_issue_id
 
         def on_confirm(ok: bool | None) -> None:
             if ok:
-                self.issue_store.delete_issue(issue_id)
-                self.selected_issue_id = None
-                self._render_issues()
-                self.notify(f"Deleted local issue #{issue_id}.")
+                self._run_issue_mutation(lambda: self._op_delete_issue(issue_id))
 
         self.push_screen(
             ConfirmModal(f"Delete local issue #{issue_id}?", "This cannot be undone.", "Delete"),
@@ -1077,10 +1443,11 @@ class GitRepoBrowserApp(App):
     def action_open_gh_issue(self) -> None:
         if not self.issues_enabled or not self._on_tab("tab-issues"):
             return
-        if self.selected_gh_issue_id is None:
+        gh_id = self._current_gh_issue_id()
+        if gh_id is None:
             self.notify("Select a GitHub issue first.", severity="warning")
             return
-        self._open_gh_issue_worker(self.selected_gh_issue_id)
+        self._open_gh_issue_worker(gh_id)
 
     @work(exclusive=True)
     async def _open_gh_issue_worker(self, issue_id: int) -> None:
@@ -1150,10 +1517,11 @@ class GitRepoBrowserApp(App):
 
     @on(Button.Pressed, "#btn-switch-branch")
     def btn_switch_branch(self) -> None:
-        if not self.selected_branch:
+        target = self._current_branch_target()
+        if not target:
             self.notify("Select a branch first.", severity="warning")
             return
-        self._switch_branch_worker(self.selected_branch)
+        self._switch_branch_worker(target)
 
     @on(Button.Pressed, "#btn-pull")
     def btn_pull(self) -> None:
@@ -1179,12 +1547,18 @@ class GitRepoBrowserApp(App):
     def btn_toggle_issue(self) -> None:
         self.action_toggle_issue_state()
 
+    def _resolve_status_editor_target(self) -> tuple[Path, int | None] | None:
+        entry = self._current_status_entry()
+        if entry is None or not entry.actionable or entry.is_dir:
+            return None
+        path = Path(self.git.repo_path) / entry.path
+        return (path, None) if path.is_file() else None
+
     def _resolve_editor_target(self) -> tuple[Path, int | None] | None:
         if self._on_tab("tab-files") and self.selected_file and self.selected_file.is_file():
             return self.selected_file, None
-        if self._on_tab("tab-status") and self.selected_status_path:
-            path = Path(self.git.repo_path) / self.selected_status_path
-            return (path, None) if path.is_file() else None
+        if self._on_tab("tab-status"):
+            return self._resolve_status_editor_target()
         if self._on_tab("tab-search") and self.selected_search_hit:
             rel_path, line_num = self.selected_search_hit
             path = Path(self.git.repo_path) / rel_path
@@ -1213,6 +1587,8 @@ class GitRepoBrowserApp(App):
     @on(Button.Pressed, "#btn-scan-todos")
     @work(exclusive=True)
     async def btn_scan_todos(self) -> None:
+        if not self._require_writable_issues():
+            return
         todos = await self.git.scan_todos()
         if not todos:
             self.notify("No TODO/FIXME/HACK comments found.")
@@ -1230,13 +1606,43 @@ class GitRepoBrowserApp(App):
 
             def on_issue_close(result: dict[str, str] | None) -> None:
                 if result:
-                    self.issue_store.add_issue(result["title"], result["body"], result["label"])
-                    self._render_issues()
-                    self.notify(f"Created issue: {result['title']}")
+                    self._run_issue_mutation(
+                        lambda: self._op_add_issue(result["title"], result["body"], result["label"])
+                    )
 
             self.push_screen(NewIssueModal(prefill), on_issue_close)
 
         self.push_screen(TodoScannerModal(todos), on_todo_selected)
+
+    # -----------------------------------------------------------------
+    # Tasks, Pre-commit Checks & Trust Decisions
+    # -----------------------------------------------------------------
+
+    def _request_trusted_execution(self, cmd: list[str], on_approved: Callable[[], object]) -> None:
+        missing = check_runner_available(cmd)
+        if missing is not None:
+            self.notify(missing, severity="error")
+            return
+        if self.git.repo_path in self.trusted_exec_roots:
+            on_approved()
+            return
+
+        def on_confirm(ok: bool | None) -> None:
+            if ok:
+                self.trusted_exec_roots.add(self.git.repo_path)
+                on_approved()
+            else:
+                self.notify("Execution cancelled.")
+
+        detail = (
+            "This runs repository code with your user permissions.\n"
+            f"Working directory: {self.git.repo_path}\n"
+            f"Command: {format_command(cmd)}"
+        )
+        self.push_screen(
+            ConfirmModal("Trust and run repository command?", detail, "Trust & Run"),
+            on_confirm,
+        )
 
     @on(DataTable.RowHighlighted, "#tasks-table")
     def on_task_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -1249,7 +1655,8 @@ class GitRepoBrowserApp(App):
         if event.row_key and event.row_key.value is not None:
             cmd = self.tasks_cache[int(event.row_key.value)]["cmd"]
             if isinstance(cmd, list):
-                self._run_task_worker([str(c) for c in cmd])
+                resolved = [str(c) for c in cmd]
+                self._request_trusted_execution(resolved, lambda: self._run_task_worker(resolved))
 
     @on(Button.Pressed, "#btn-run-task")
     def btn_run_task(self) -> None:
@@ -1258,65 +1665,71 @@ class GitRepoBrowserApp(App):
             return
         cmd = self.tasks_cache[self.selected_task_idx]["cmd"]
         if isinstance(cmd, list):
-            self._run_task_worker([str(c) for c in cmd])
+            resolved = [str(c) for c in cmd]
+            self._request_trusted_execution(resolved, lambda: self._run_task_worker(resolved))
 
     @on(Button.Pressed, "#btn-cancel-task")
-    def btn_cancel_task(self) -> None:
-        if self.active_task_proc is not None and self.active_task_proc.returncode is None:
-            self.active_task_proc.terminate()
-            self.notify("Task cancelled.", severity="warning")
-        else:
+    @work(group="task_cancel")
+    async def btn_cancel_task(self) -> None:
+        if not self.process_coordinator.is_running:
             self.notify("No running task.", severity="warning")
+            return
+        if await self.process_coordinator.cancel():
+            self.notify("Task cancelled.", severity="warning")
 
     @work(exclusive=True, group="task_run")
     async def _run_task_worker(self, cmd: list[str]) -> None:
         log = self.query_one("#detail-view", RichLog)
         log.clear()
-        log.write(Text(f"$ {' '.join(cmd)}\n"))
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=self.git.repo_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-        except Exception as e:
-            log.write(Text(f"Failed to start task: {e}"))
+        log.write(Text(f"$ {format_command(cmd)}\n"))
+        result = await self.process_coordinator.run(
+            cmd,
+            self.git.repo_path,
+            on_line=lambda line: log.write(Text(line)),
+        )
+        if result.error:
+            log.write(Text(f"Failed to start task: {result.error}"))
+            self.notify(f"Task failed: {result.error}", severity="error")
             return
-        self.active_task_proc = proc
-        if proc.stdout is not None:
-            while line := await proc.stdout.readline():
-                log.write(Text(line.decode("utf-8", errors="replace").rstrip()))
-        rc = await proc.wait()
-        self.active_task_proc = None
-        status = "PASS" if rc == 0 else f"FAIL (exit {rc})"
+        if result.cancelled:
+            log.write(Text("\n[CANCELLED]"))
+            return
+        status = "PASS" if result.returncode == 0 else f"FAIL (exit {result.returncode})"
         log.write(Text(f"\n[{status}]"))
-        self.notify(f"Task {status}", severity="information" if rc == 0 else "error")
+        self.notify(f"Task {status}", severity="information" if result.returncode == 0 else "error")
 
     @on(Button.Pressed, "#btn-run-checks")
-    @work(exclusive=True, group="task_run")
-    async def btn_run_checks(self) -> None:
+    def btn_run_checks(self) -> None:
+        if not self.repo_available:
+            return
         cmd = detect_check_command(self.git.repo_path)
         if not cmd:
             self.notify("No check runner (pre-commit, ruff, pytest) detected.", severity="warning")
             return
+        self._request_trusted_execution(cmd, lambda: self._run_checks_worker(cmd))
+
+    @work(exclusive=True, group="task_run")
+    async def _run_checks_worker(self, cmd: list[str]) -> None:
         badge = self.query_one("#checks-badge", Static)
         badge.update(" Checks: ... ")
         log = self.query_one("#detail-view", RichLog)
         log.clear()
-        log.write(Text(f"$ {' '.join(cmd)}\n"))
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=self.git.repo_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        stdout, _ = await proc.communicate()
-        output = stdout.decode("utf-8", errors="replace")
-        if output:
-            self._show_detail(f"$ {' '.join(cmd)}\n\n{output}")
-        passed = proc.returncode == 0
+        log.write(Text(f"$ {format_command(cmd)}\n"))
+        result = await self.process_coordinator.run(cmd, self.git.repo_path)
+        if result.error:
+            badge.update("")
+            self._show_detail(f"$ {format_command(cmd)}\n\nFailed: {result.error}")
+            self.notify(f"Checks failed: {result.error}", severity="error")
+            return
+        if result.output:
+            self._show_detail(f"$ {format_command(cmd)}\n\n{result.output}")
+        if result.cancelled:
+            badge.update("")
+            self._last_checks_state = None
+            return
+        passed = result.returncode == 0
         badge.update(" Checks: PASS " if passed else " Checks: FAIL ")
+        self._last_checks_state = (await self.git.get_head_hash(), self._status_signature())
         self.notify(
             "Checks passed." if passed else "Checks failed.",
             severity="information" if passed else "error",
@@ -1361,5 +1774,5 @@ class GitRepoBrowserApp(App):
             ]
             self._render_issues()
             self.notify(f"Loaded {len(self.gh_issues)} GitHub issues.")
-        except Exception as e:
-            self.notify(f"Parse error: {e}", severity="error")
+        except Exception as exc:
+            self.notify(f"Parse error: {exc}", severity="error")

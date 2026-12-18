@@ -8,7 +8,9 @@ import pytest
 from gitcockpit.tasks import (
     detect_check_command,
     detect_tasks,
+    detect_tasks_with_errors,
     draft_commit_message,
+    format_command,
     resolve_llm_command,
 )
 
@@ -34,10 +36,21 @@ def test_detect_tasks_all_sources(tmp_path: Path) -> None:
     assert ("pyproject.toml", "ruff check") in names
 
 
-def test_detect_tasks_handles_invalid_files(tmp_path: Path) -> None:
-    (tmp_path / "package.json").write_text("{bad", encoding="utf-8")
+def test_detect_tasks_handles_invalid_files_and_isolates_errors(tmp_path: Path) -> None:
+    (tmp_path / "Makefile").write_text("build:\n\techo ok\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text("[]", encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text("bad = [", encoding="utf-8")
-    assert detect_tasks(tmp_path) == []
+
+    tasks, warnings = detect_tasks_with_errors(tmp_path)
+    assert [(t["source"], t["name"]) for t in tasks] == [("Makefile", "build")]
+    assert len(warnings) == 2
+    assert any("package.json" in w for w in warnings)
+    assert any("pyproject.toml" in w for w in warnings)
+
+    (tmp_path / "package.json").write_text('{"scripts": 123}', encoding="utf-8")
+    tasks2, warnings2 = detect_tasks_with_errors(tmp_path)
+    assert [(t["source"], t["name"]) for t in tasks2] == [("Makefile", "build")]
+    assert any("package.json" in w for w in warnings2)
 
 
 def test_detect_check_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -65,6 +78,7 @@ def test_resolve_llm_and_draft_commit(tmp_path: Path, monkeypatch: pytest.Monkey
     )
     cmd = resolve_llm_command()
     assert cmd is not None
+    assert "python" in format_command(cmd).lower()
 
     async def scenario() -> None:
         ok, msg = await draft_commit_message("", cmd, str(tmp_path))
@@ -72,5 +86,10 @@ def test_resolve_llm_and_draft_commit(tmp_path: Path, monkeypatch: pytest.Monkey
         ok, msg = await draft_commit_message("+hello", cmd, str(tmp_path))
         assert ok
         assert msg == "feat: drafted"
+        ok_missing, err_missing = await draft_commit_message(
+            "+hello", ["definitely-missing-llm-bin-xyz"], str(tmp_path)
+        )
+        assert not ok_missing
+        assert "not found" in err_missing
 
     asyncio.run(scenario())

@@ -39,7 +39,7 @@ gitcockpit . --no-issues                # Start with Issues hidden
 
 | Argument | Meaning | Default |
 | --- | --- | --- |
-| `repo` | Path to a working copy. Use the repository root for predictable issue storage. | `.` |
+| `repo` | Path to a Git working copy (root or subdirectory). | `.` |
 | `--limit N` | Maximum number of commits to load | `100` |
 | `--no-issues` | Hide the Issues tab at startup | Issues visible |
 | `-h`, `--help` | Print usage and exit | |
@@ -83,7 +83,7 @@ Uppercase shortcuts use **Shift**. In particular, **c** changes a local issue's 
 | `c` | Close or reopen the selected local issue |
 | `q` | Quit |
 
-Pull and push run `git pull` and `git push` directly. If a new branch has no upstream, configure one in Git before trying again. The branch deletion dialog also offers force deletion, which can remove a branch with unmerged commits.
+Pull runs `git pull` directly. Push runs `git push` directly; if a branch has no upstream yet, GitCockpit prompts you to choose a remote and confirm setting upstream tracking (`git push -u <remote> <branch>`) before retrying. The branch deletion dialog also offers force deletion, which can remove a branch with unmerged commits.
 
 ## Issue tracking
 
@@ -91,9 +91,9 @@ Pull and push run `git pull` and `git push` directly. If a new branch has no ups
 
 Press **n** to capture a task with a title, description, and label. Use **c** to close it or reopen it later. These actions stay local.
 
-When you open a repository root with a `.git` directory, GitCockpit saves tasks in `.git/local_issues.json`. A regular push won't share them, and a fresh clone won't contain them.
+GitCockpit resolves your repository's per-worktree Git metadata directory (`git rev-parse --git-dir`) and saves tasks in `local_issues.json` inside that directory (for example `.git/local_issues.json`, or `.git/worktrees/<name>/local_issues.json` in a linked worktree). A regular push won't share them, a fresh clone won't contain them, and **Stage All** cannot stage them.
 
-> **Note:** If the directory you open has no `.git` directory of its own, GitCockpit writes `local_issues.json` directly into that directory. This can happen in a subdirectory or a linked worktree where `.git` is a file. Check **Status** before staging so you don't commit personal notes.
+If no Git working-tree metadata directory is available, local issue writes are disabled instead of writing into the working tree. If an older working-tree `local_issues.json` is present, GitCockpit prompts you to migrate it into the Git metadata directory.
 
 ### GitHub issues
 

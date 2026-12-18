@@ -8,6 +8,8 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static, TextArea
 
+from .tasks import MAX_AI_DIFF_CHARS
+
 
 class NewBranchModal(ModalScreen[str | None]):
     CSS = """
@@ -243,10 +245,12 @@ class CommitModal(ModalScreen[tuple[str, bool] | None]):
         self,
         last_message: str = "",
         ai_drafter: Callable[[], Awaitable[tuple[bool, str]]] | None = None,
+        ai_tool_label: str | None = None,
     ) -> None:
         super().__init__()
         self.last_message = last_message
         self.ai_drafter = ai_drafter
+        self.ai_tool_label = ai_tool_label
         self._draft = ""
 
     def compose(self) -> ComposeResult:
@@ -255,6 +259,11 @@ class CommitModal(ModalScreen[tuple[str, bool] | None]):
             yield Label("Commit Message")
             yield TextArea(id="commit-msg")
             yield Checkbox("Amend last commit", id="commit-amend")
+            if self.ai_drafter is not None and self.ai_tool_label:
+                yield Static(
+                    f"AI draft sends staged diff (up to {MAX_AI_DIFF_CHARS} chars) to: {self.ai_tool_label}",
+                    id="ai-disclosure",
+                )
             with Horizontal(id="commit-buttons"):
                 yield Button("Draft with AI", id="draft-ai", disabled=self.ai_drafter is None)
                 yield Button("Cancel", variant="default", id="cancel")
@@ -537,3 +546,76 @@ class TodoScannerModal(ModalScreen[tuple[str, int, str] | None]):
         tbl = self.query_one("#todo-table", DataTable)
         if tbl.cursor_row is not None and 0 <= tbl.cursor_row < len(self.todos):
             self.dismiss(self.todos[tbl.cursor_row])
+
+
+class PushUpstreamModal(ModalScreen[str | None]):
+    """Confirm destination remote and tracking branch change before pushing with `-u`."""
+
+    CSS = """
+    PushUpstreamModal {
+        align: center middle;
+    }
+    #push-upstream-dialog {
+        width: 72;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #remote-table {
+        height: auto;
+        max-height: 10;
+        margin-top: 1;
+    }
+    #push-upstream-buttons {
+        align: right middle;
+        height: 3;
+        margin-top: 1;
+    }
+    #push-upstream-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(self, branch: str, remotes: list[str]) -> None:
+        super().__init__()
+        self.branch = branch
+        ordered = (
+            ["origin", *(r for r in remotes if r != "origin")]
+            if "origin" in remotes
+            else list(remotes)
+        )
+        self.remotes = ordered
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="push-upstream-dialog"):
+            yield Static(f"No upstream configured for '{self.branch}'")
+            yield Static(
+                f"Select a remote to push and set tracking (git push -u <remote> {self.branch}):"
+            )
+            yield DataTable(id="remote-table", cursor_type="row")
+            with Horizontal(id="push-upstream-buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button("Push & Set Upstream", variant="primary", id="confirm-push")
+
+    def on_mount(self) -> None:
+        tbl = self.query_one("#remote-table", DataTable)
+        tbl.add_columns("Remote", "Destination")
+        for remote in self.remotes:
+            tbl.add_row(remote, f"{remote}/{self.branch}", key=remote)
+        tbl.focus()
+
+    @on(DataTable.RowSelected, "#remote-table")
+    def handle_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.row_key and isinstance(event.row_key.value, str):
+            self.dismiss(event.row_key.value)
+
+    @on(Button.Pressed, "#cancel")
+    def handle_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#confirm-push")
+    def handle_confirm(self) -> None:
+        tbl = self.query_one("#remote-table", DataTable)
+        if tbl.cursor_row is not None and 0 <= tbl.cursor_row < len(self.remotes):
+            self.dismiss(self.remotes[tbl.cursor_row])

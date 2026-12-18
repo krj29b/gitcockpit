@@ -1,0 +1,321 @@
+"""Process coordinator and bounded file/stream readers."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import signal
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+MAX_PREVIEW_BYTES = 256 * 1024
+MAX_PREVIEW_LINES = 800
+MAX_PREVIEW_LINE_CHARS = 4000
+MAX_TASK_OUTPUT_BYTES = 512 * 1024
+MAX_SEARCH_RESULTS = 200
+MAX_SEARCH_BYTES = 512 * 1024
+MAX_AI_DIFF_BYTES = 16 * 1024
+_READ_CHUNK_SIZE = 16 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class FilePreview:
+    """Bounded file preview result."""
+
+    text: str
+    is_binary: bool
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BoundedOutput:
+    """Bounded byte stream capture result."""
+
+    data: bytes
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RunResult:
+    """Outcome of a coordinated subprocess run."""
+
+    returncode: int | None
+    output: str
+    cancelled: bool
+    truncated: bool
+    error: str = ""
+
+
+def truncate_preview_text(
+    text: str,
+    *,
+    max_lines: int = MAX_PREVIEW_LINES,
+    max_line_chars: int = MAX_PREVIEW_LINE_CHARS,
+) -> tuple[str, bool]:
+    """Bound preview text by line count and per-line character length."""
+    lines = text.splitlines()
+    was_truncated = False
+    capped: list[str] = []
+    for line in lines[:max_lines]:
+        if len(line) > max_line_chars:
+            capped.append(f"{line[:max_line_chars]} ... [line truncated]")
+            was_truncated = True
+        else:
+            capped.append(line)
+    result = "\n".join(capped)
+    if len(lines) > max_lines:
+        result += f"\n\n... [Truncated {len(lines) - max_lines} lines for performance]"
+        was_truncated = True
+    return result, was_truncated
+
+
+def read_file_preview(
+    path: Path,
+    *,
+    max_bytes: int = MAX_PREVIEW_BYTES,
+    max_lines: int = MAX_PREVIEW_LINES,
+) -> FilePreview:
+    """Read a bounded preview from a file, skipping binary content."""
+    with path.open("rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if b"\x00" in raw[:8192]:
+        return FilePreview(
+            text=f"[Binary file preview skipped: {path.name}]",
+            is_binary=True,
+            truncated=False,
+        )
+    byte_truncated = len(raw) > max_bytes
+    decoded = raw[:max_bytes].decode("utf-8", errors="replace")
+    bounded, line_truncated = truncate_preview_text(decoded, max_lines=max_lines)
+    if byte_truncated:
+        bounded += f"\n\n... [Truncated at {max_bytes // 1024} KiB]"
+    return FilePreview(
+        text=bounded,
+        is_binary=False,
+        truncated=byte_truncated or line_truncated,
+    )
+
+
+def spawn_kwargs_for_process_group() -> dict[str, object]:
+    """Return platform kwargs so a child subprocess owns its process group/session."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+async def _terminate_posix_group(proc: asyncio.subprocess.Process, grace_seconds: float) -> None:
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    try:
+        if killpg is not None:
+            killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.terminate()
+    try:
+        async with asyncio.timeout(grace_seconds):
+            await proc.wait()
+        return
+    except TimeoutError:
+        pass
+    try:
+        if killpg is not None:
+            killpg(proc.pid, sigkill)
+        elif proc.returncode is None:
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        if proc.returncode is None:
+            proc.kill()
+    await proc.wait()
+
+
+async def _terminate_windows_tree(proc: asyncio.subprocess.Process) -> None:
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            "taskkill",
+            "/PID",
+            str(proc.pid),
+            "/T",
+            "/F",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await killer.wait()
+    except OSError:
+        pass
+    if proc.returncode is None:
+        proc.kill()
+    await proc.wait()
+
+
+async def terminate_process_tree(
+    proc: asyncio.subprocess.Process,
+    *,
+    grace_seconds: float = 2.0,
+) -> None:
+    """Terminate a child subprocess and its descendants and wait for exit."""
+    if proc.returncode is not None:
+        return
+    if os.name == "nt":
+        await _terminate_windows_tree(proc)
+    else:
+        await _terminate_posix_group(proc, grace_seconds)
+
+
+async def read_stream_bounded(
+    stream: asyncio.StreamReader | None,
+    max_bytes: int,
+) -> BoundedOutput:
+    """Read up to max_bytes from an async stream without buffering unbounded output."""
+    if stream is None:
+        return BoundedOutput(data=b"", truncated=False)
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = (max_bytes + 1) - total
+        chunk = await stream.read(min(_READ_CHUNK_SIZE, remaining))
+        if not chunk:
+            return BoundedOutput(data=b"".join(chunks), truncated=False)
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            joined = b"".join(chunks)[:max_bytes]
+            return BoundedOutput(data=joined, truncated=True)
+
+
+def check_runner_available(cmd: list[str]) -> str | None:
+    """Return an error message if the command executable is missing, else None."""
+    if not cmd or not cmd[0].strip():
+        return "Empty command."
+    exe = cmd[0]
+    if Path(exe).is_file() or shutil.which(exe) is not None:
+        return None
+    return f"Runner '{exe}' not found on PATH."
+
+
+async def _read_lines_bounded(
+    stream: asyncio.StreamReader | None,
+    max_bytes: int,
+    on_line: Callable[[str], object] | None,
+) -> tuple[str, bool]:
+    if stream is None:
+        return "", False
+    lines: list[str] = []
+    total_bytes = 0
+    truncated = False
+    while raw_line := await stream.readline():
+        total_bytes += len(raw_line)
+        if total_bytes > max_bytes:
+            truncated = True
+            break
+        text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        lines.append(text)
+        if on_line is not None:
+            on_line(text)
+    if truncated:
+        notice = f"... [Output truncated at {max_bytes // 1024} KiB]"
+        lines.append(notice)
+        if on_line is not None:
+            on_line(notice)
+    return "\n".join(lines), truncated
+
+
+class ProcessCoordinator:
+    """Owns the active task/check subprocess, cancellation, and cleanup."""
+
+    def __init__(self) -> None:
+        self._proc: asyncio.subprocess.Process | None = None
+        self._run_lock = asyncio.Lock()
+        self._cancel_requested = False
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    async def cancel(self) -> bool:
+        """Terminate the active process tree and wait until it exits."""
+        proc = self._proc
+        if proc is None or proc.returncode is not None:
+            return False
+        self._cancel_requested = True
+        await terminate_process_tree(proc)
+        return True
+
+    async def shutdown(self) -> None:
+        """Terminate any active child process during application shutdown."""
+        await self.cancel()
+
+    async def run(
+        self,
+        cmd: list[str],
+        cwd: str | Path,
+        *,
+        on_line: Callable[[str], object] | None = None,
+        max_bytes: int = MAX_TASK_OUTPUT_BYTES,
+    ) -> RunResult:
+        """Run a command exclusively, cancelling any prior active child first."""
+        await self.cancel()
+        async with self._run_lock:
+            missing = check_runner_available(cmd)
+            if missing is not None:
+                return RunResult(
+                    returncode=None,
+                    output="",
+                    cancelled=False,
+                    truncated=False,
+                    error=missing,
+                )
+            return await self._spawn_and_wait(cmd, cwd, on_line=on_line, max_bytes=max_bytes)
+
+    async def _spawn_and_wait(
+        self,
+        cmd: list[str],
+        cwd: str | Path,
+        *,
+        on_line: Callable[[str], object] | None,
+        max_bytes: int,
+    ) -> RunResult:
+        self._cancel_requested = False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(cwd),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                **spawn_kwargs_for_process_group(),  # type: ignore[arg-type]
+            )
+        except OSError as exc:
+            return RunResult(
+                returncode=None,
+                output="",
+                cancelled=False,
+                truncated=False,
+                error=str(exc),
+            )
+        self._proc = proc
+        truncated = False
+        output = ""
+        try:
+            output, truncated = await _read_lines_bounded(proc.stdout, max_bytes, on_line)
+            if truncated and proc.returncode is None:
+                await terminate_process_tree(proc)
+            else:
+                await proc.wait()
+            return RunResult(
+                returncode=proc.returncode,
+                output=output,
+                cancelled=self._cancel_requested,
+                truncated=truncated,
+            )
+        except asyncio.CancelledError:
+            await terminate_process_tree(proc)
+            raise
+        finally:
+            if proc.returncode is None:
+                await terminate_process_tree(proc)
+            if self._proc is proc:
+                self._proc = None

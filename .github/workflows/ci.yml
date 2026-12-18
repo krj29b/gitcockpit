@@ -87,12 +87,17 @@ jobs:
       - name: Install Python (from .python-version)
         run: uv python install
 
+      - name: Install dependencies
+        run: |
+          uv lock --check
+          uv sync --frozen --group dev
+
       - name: Audit locked runtime dependencies (pip-audit)
         run: |
           req="$(mktemp)"
           trap 'rm -f "$req"' EXIT
           uv export --frozen --no-emit-project --no-dev -o "$req"
-          uvx pip-audit --strict --disable-pip --require-hashes --progress-spinner off -r "$req"
+          uv run --frozen python -m pip_audit --strict --disable-pip --require-hashes --progress-spinner off -r "$req"
 
   secret-scan:
     name: Secret scan (gitleaks)
@@ -108,5 +113,9 @@ jobs:
 
       - name: Run gitleaks
         run: |
-          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz | tar -xz gitleaks
-          ./gitleaks git --redact --verbose
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -sSfL -o "$tmp/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz
+          echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  $tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/gitleaks.tar.gz" -C "$tmp" gitleaks
+          "$tmp/gitleaks" git --redact --verbose

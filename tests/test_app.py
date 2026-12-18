@@ -13,6 +13,7 @@ from gitcockpit.modals import (
     NewIssueModal,
     NewStashModal,
     NewTagModal,
+    PushUpstreamModal,
     ResetModal,
     TodoScannerModal,
 )
@@ -650,6 +651,8 @@ def test_tasks_tab_and_precommit_checks(repo: Path, monkeypatch: pytest.MonkeyPa
         lambda _p: [sys.executable, "-c", "print('ok')"],
     )
 
+    resolved_repo = repo.resolve()
+
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
         async with app.run_test(size=(120, 50)) as pilot:
@@ -669,6 +672,10 @@ def test_tasks_tab_and_precommit_checks(repo: Path, monkeypatch: pytest.MonkeyPa
             await pilot.press("down", "up")
             await pilot.pause(0.3)
             app.query_one("#btn-run-task", Button).press()
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            assert str(resolved_repo) in app.screen.detail
+            await pilot.click("#confirm")
             await pilot.pause(1)
 
             app.query_one("#tabs", TabbedContent).active = "tab-status"
@@ -677,6 +684,12 @@ def test_tasks_tab_and_precommit_checks(repo: Path, monkeypatch: pytest.MonkeyPa
             await pilot.pause(1)
             badge = app.query_one("#checks-badge", Static).render()
             assert "PASS" in str(badge)
+
+            # Mutating the working tree invalidates the stale PASS badge
+            (repo / "dirty_after_checks.txt").write_text("dirty\n", encoding="utf-8")
+            app.refresh_all_data()
+            await pilot.pause(1)
+            assert str(app.query_one("#checks-badge", Static).render()).strip() == ""
 
     asyncio.run(scenario())
 
@@ -697,11 +710,407 @@ def test_commit_modal_draft_with_ai(repo: Path, monkeypatch: pytest.MonkeyPatch)
             await pilot.press("C")
             await pilot.pause(0.3)
             assert isinstance(app.screen, CommitModal)
+            disclosure = app.screen.query_one("#ai-disclosure", Static).render()
+            assert "AI draft sends staged diff" in str(disclosure)
             assert not app.screen.query_one("#draft-ai", Button).disabled
             await pilot.click("#draft-ai")
             await pilot.pause(1)
             assert app.screen.query_one("#commit-msg", TextArea).text.strip() == "feat: ai"
             await pilot.click("#cancel")
             await pilot.pause(0.3)
+
+    asyncio.run(scenario())
+
+
+# -----------------------------------------------------------------
+# Audit Pilot Regression Tests (A02, A05, A06, A07, A08, A09, A10, A11, A12)
+# -----------------------------------------------------------------
+
+
+def test_a02_app_launched_from_subdirectory_stages_exact_file(repo: Path) -> None:
+    from conftest import run_git
+
+    sub = repo / "sub"
+    sub.mkdir()
+    (repo / "file.txt").write_text("root\n", encoding="utf-8")
+    (sub / "file.txt").write_text("sub\n", encoding="utf-8")
+    run_git(repo, "add", "file.txt", "sub/file.txt")
+    run_git(repo, "commit", "-m", "siblings")
+    (repo / "file.txt").write_text("root-changed\n", encoding="utf-8")
+    (sub / "file.txt").write_text("sub-changed\n", encoding="utf-8")
+
+    resolved_repo = repo.resolve()
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(sub))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            assert Path(app.git.repo_path) == resolved_repo
+            app.query_one("#tabs", TabbedContent).active = "tab-status"
+            await pilot.pause(0.3)
+            tbl = app.query_one("#status-table", DataTable)
+            tbl.focus()
+            await pilot.pause(0.2)
+            # Find row for root file.txt and move cursor to it
+            target_idx = next(
+                idx
+                for idx, r in enumerate(tbl.ordered_rows)
+                if app.status_entries[str(r.key.value)].path == "file.txt"
+            )
+            tbl.move_cursor(row=target_idx)
+            await pilot.pause(0.3)
+            await pilot.press("space")
+            await pilot.pause(1)
+            assert app.status_map["file.txt"] == "M "
+            assert app.status_map["sub/file.txt"] == " M"
+
+    asyncio.run(scenario())
+
+
+def test_a05_bare_repo_and_failed_status_show_error_not_clean(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conftest import run_git
+
+    bare = tmp_path / "bare.git"
+    bare.mkdir()
+    run_git(bare, "init", "--bare")
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(bare))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            assert not app.repo_available
+            assert app.status_error is not None
+            tbl = app.query_one("#status-table", DataTable)
+            row = tbl.get_row_at(0)
+            assert row[0] == "ERR"
+            assert "Working tree clean" not in str(row[1])
+            assert app.query_one("#btn-stage-all", Button).disabled
+
+        # Also test failed status query on an otherwise valid repository
+        app2 = GitRepoBrowserApp(str(repo))
+
+        async def fail_status():
+            from gitcockpit.git import StatusResult
+
+            return StatusResult(ok=False, entries=[], error="git index locked")
+
+        monkeypatch.setattr(app2.git, "get_status_result", fail_status)
+        async with app2.run_test(size=(120, 50)) as pilot2:
+            await pilot2.pause(1)
+            assert app2.status_error == "git index locked"
+            row2 = app2.query_one("#status-table", DataTable).get_row_at(0)
+            assert row2[0] == "ERR"
+            assert "git index locked" in str(row2[1])
+            assert app2.query_one("#btn-commit", Button).disabled
+
+    asyncio.run(scenario())
+
+
+def test_a06_filtered_zero_rows_blocks_commit_and_issue_actions(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        app.issue_store.add_issue("Tracked bug", "details", "bug")
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            app.query_one("#commits-table", DataTable).focus()
+            await pilot.press("down")
+            await pilot.pause(0.3)
+            assert app.selected_commit is not None
+
+            # Filter commits to zero rows
+            await pilot.press("/")
+            await pilot.press(*"nomatchxyz")
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert app.query_one("#commits-table", DataTable).row_count == 0
+            assert app.selected_commit is None
+
+            for key in ("R", "v", "y"):
+                await pilot.press(key)
+                await pilot.pause(0.2)
+                assert not isinstance(app.screen, (ResetModal, ConfirmModal))
+
+            # Same invariant for issues filtered to zero rows
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            app.query_one("#tabs", TabbedContent).active = "tab-issues"
+            await pilot.pause(0.3)
+            app.query_one("#issues-table", DataTable).focus()
+            await pilot.press("down", "up")
+            await pilot.pause(0.2)
+            assert app.selected_issue_id == 1
+
+            await pilot.press("/")
+            await pilot.press(*"nomatchxyz")
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert app.query_one("#issues-table", DataTable).row_count == 0
+            assert app.selected_issue_id is None
+            await pilot.press("e")
+            await pilot.pause(0.2)
+            assert not isinstance(app.screen, NewIssueModal)
+            await pilot.press("x")
+            await pilot.pause(0.2)
+            assert not isinstance(app.screen, ConfirmModal)
+
+    asyncio.run(scenario())
+
+
+def test_a07_push_modal_two_remotes_cancel_and_confirm(repo: Path, tmp_path: Path) -> None:
+    from conftest import run_git
+
+    origin = tmp_path / "origin.git"
+    backup = tmp_path / "backup.git"
+    for r in (origin, backup):
+        r.mkdir()
+        run_git(r, "init", "--bare", "-b", "main")
+    run_git(repo, "remote", "add", "origin", str(origin))
+    run_git(repo, "remote", "add", "backup", str(backup))
+    run_git(repo, "switch", "-c", "topic")
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            await pilot.press("P")
+            await pilot.pause(0.5)
+            assert isinstance(app.screen, PushUpstreamModal)
+            await pilot.click("#cancel")
+            await pilot.pause(0.5)
+
+            # Neither remote nor upstream changed after cancel
+            _, refs_origin = await app.git.run_git("ls-remote", str(origin))
+            _, refs_backup = await app.git.run_git("ls-remote", str(backup))
+            assert "topic" not in refs_origin
+            assert "topic" not in refs_backup
+            _, upstream = await app.git.run_git(
+                "for-each-ref", "--format=%(upstream:short)", "refs/heads/topic"
+            )
+            assert upstream == ""
+
+            # Confirm push to backup remote
+            await pilot.press("P")
+            await pilot.pause(0.5)
+            assert isinstance(app.screen, PushUpstreamModal)
+            tbl = app.screen.query_one("#remote-table", DataTable)
+            tbl.move_cursor(row=1)  # backup (origin is ordered first)
+            await pilot.click("#confirm-push")
+            await pilot.pause(1.5)
+            _, refs_backup_after = await app.git.run_git("ls-remote", str(backup))
+            assert "refs/heads/topic" in refs_backup_after
+
+    asyncio.run(scenario())
+
+
+def test_a08_rebase_modal_shows_accurate_wording_and_replays_current(repo: Path) -> None:
+    from conftest import run_git
+
+    run_git(repo, "stash", "-u")
+    (repo / "m.txt").write_text("m\n", encoding="utf-8")
+    run_git(repo, "add", "m.txt")
+    run_git(repo, "commit", "-m", "main diverge")
+    run_git(repo, "switch", "-c", "feature", "HEAD~1")
+    (repo / "f.txt").write_text("f\n", encoding="utf-8")
+    run_git(repo, "add", "f.txt")
+    run_git(repo, "commit", "-m", "feature diverge")
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            main_tip_before = (await app.git.run_git("rev-parse", "main"))[1]
+            app.query_one("#tabs", TabbedContent).active = "tab-branches"
+            await pilot.pause(0.3)
+            tbl = app.query_one("#branches-table", DataTable)
+            tbl.focus()
+            main_row = next(
+                idx for idx, r in enumerate(tbl.ordered_rows) if str(r.key.value) == "main"
+            )
+            tbl.move_cursor(row=main_row)
+            await pilot.pause(0.3)
+            await pilot.press("B")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            assert "Replay current branch 'feature' onto 'main'" in app.screen.detail
+            assert "rewrites 'feature'" in app.screen.detail
+            await pilot.click("#confirm")
+            await pilot.pause(1.5)
+            main_tip_after = (await app.git.run_git("rev-parse", "main"))[1]
+            assert main_tip_before == main_tip_after
+            assert (repo / "m.txt").exists()
+            assert (repo / "f.txt").exists()
+
+    asyncio.run(scenario())
+
+
+def test_a09_cancel_and_quit_terminate_long_running_child(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    monkeypatch.setattr(
+        "gitcockpit.app.detect_check_command",
+        lambda _p: [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+
+    resolved_repo = repo.resolve()
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        app.trusted_exec_roots.add(str(resolved_repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            app.query_one("#tabs", TabbedContent).active = "tab-status"
+            await pilot.pause(0.3)
+            app.query_one("#btn-run-checks", Button).press()
+            for _ in range(30):
+                if app.process_coordinator.is_running:
+                    break
+                await pilot.pause(0.05)
+            assert app.process_coordinator.is_running
+            app.query_one("#btn-cancel-task", Button).press()
+            await pilot.pause(1)
+            assert not app.process_coordinator.is_running
+            assert str(app.query_one("#checks-badge", Static).render()).strip() == ""
+
+            # Start again and quit directly: on_unmount must shut down child cleanly
+            app.query_one("#btn-run-checks", Button).press()
+            for _ in range(30):
+                if app.process_coordinator.is_running:
+                    break
+                await pilot.pause(0.05)
+            assert app.process_coordinator.is_running
+        assert not app.process_coordinator.is_running
+
+    asyncio.run(scenario())
+
+
+def test_a10_malformed_manifest_and_trust_cancel_do_not_break_app(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    (repo / "package.json").write_text("[]", encoding="utf-8")
+    (repo / "Makefile").write_text("ok:\n\techo ok\n", encoding="utf-8")
+
+    spawned: list[object] = []
+    orig_exec = asyncio.create_subprocess_exec
+
+    async def spy_exec(*args: str, **kwargs: object) -> object:
+        if args and args[0] == sys.executable:
+            spawned.append(args)
+        return await orig_exec(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy_exec)
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1.5)
+            # Refresh succeeded despite package.json containing []
+            assert app.query_one("#commits-table", DataTable).row_count == 2
+            assert any(t["name"] == "ok" for t in app.tasks_cache)
+
+            app.tasks_cache = [{"source": "Makefile", "name": "ok", "cmd": [sys.executable, "-V"]}]
+            app._render_tasks()
+            app.query_one("#tabs", TabbedContent).active = "tab-tasks"
+            await pilot.pause(0.3)
+            app.query_one("#tasks-table", DataTable).focus()
+            await pilot.press("down", "up")
+            await pilot.pause(0.2)
+            app.query_one("#btn-run-task", Button).press()
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.click("#cancel")
+            await pilot.pause(0.3)
+            assert spawned == []
+
+    asyncio.run(scenario())
+
+
+def test_a11_failed_staged_diff_does_not_invoke_drafter(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    drafter_calls: list[str] = []
+    monkeypatch.setenv("GIT_BROWSER_LLM_CMD", f'"{sys.executable}" -c "print(\'nope\')"')
+
+    async def fake_draft(diff: str, _cmd: list[str], _cwd: str) -> tuple[bool, str]:
+        drafter_calls.append(diff)
+        return True, "unused"
+
+    monkeypatch.setattr("gitcockpit.app.draft_commit_message", fake_draft)
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+
+        async def fail_staged_diff() -> tuple[bool, str, bool]:
+            return False, "fatal: staged diff error", False
+
+        monkeypatch.setattr(app.git, "get_staged_diff", fail_staged_diff)
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            await pilot.press("C")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, CommitModal)
+            await pilot.click("#draft-ai")
+            await pilot.pause(0.5)
+            assert drafter_calls == []
+            await pilot.click("#cancel")
+
+    asyncio.run(scenario())
+
+
+def test_a12_filter_uses_cached_issues_and_delayed_save_keeps_ui_responsive(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        app.issue_store.add_issue("Alpha", "body a")
+        app.issue_store.add_issue("Beta", "body b")
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            load_calls = 0
+            orig_load = app.issue_store.load
+
+            def counting_load() -> list[dict]:
+                nonlocal load_calls
+                load_calls += 1
+                return orig_load()
+
+            monkeypatch.setattr(app.issue_store, "load", counting_load)
+
+            await pilot.press("/")
+            await pilot.press(*"Alpha")
+            await pilot.pause(0.3)
+            assert load_calls == 0
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            assert load_calls == 0
+
+            # Restore original load and simulate a slow disk save
+            monkeypatch.setattr(app.issue_store, "load", orig_load)
+            orig_add = app.issue_store.add_issue
+
+            def slow_add(title: str, body: str, label: str = "task") -> dict:
+                time.sleep(0.35)
+                return orig_add(title, body, label)
+
+            monkeypatch.setattr(app.issue_store, "add_issue", slow_add)
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            app.screen.query_one("#issue-title", Input).value = "Slow save"
+            await pilot.click("#create")
+            # Immediately switch tabs while slow disk write runs in worker thread
+            tabs = app.query_one("#tabs", TabbedContent)
+            tabs.active = "tab-branches"
+            assert tabs.active == "tab-branches"
+            await pilot.pause(0.7)
+            assert any(i["title"] == "Slow save" for i in app.local_issues_cache)
 
     asyncio.run(scenario())

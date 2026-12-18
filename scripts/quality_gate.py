@@ -100,7 +100,10 @@ def _hygiene_gate() -> GateResult:
     git_ls = subprocess.run(
         ["git", "ls-files"], cwd=ROOT, check=False, capture_output=True, text=True
     )
-    if git_ls.returncode == 0:
+    if git_ls.returncode != 0:
+        err_msg = git_ls.stderr.strip() or f"exit {git_ls.returncode}"
+        errors.append(f"Failed to enumerate tracked files via git ls-files: {err_msg}")
+    else:
         errors.extend(
             f"Sensitive/local file tracked in git: {tracked}"
             for tracked in git_ls.stdout.splitlines()
@@ -108,7 +111,7 @@ def _hygiene_gate() -> GateResult:
         )
 
     pkg = ROOT / "src" / "gitcockpit"
-    for module in ("git.py", "issues.py"):
+    for module in ("git.py", "issues.py", "tasks.py", "runner.py"):
         text = (pkg / module).read_text(encoding="utf-8")
         if re.search(r"^\s*(?:from|import)\s+(?:textual|rich)\b", text, re.MULTILINE):
             errors.append(f"{module} must not import Textual/Rich (see AGENTS.md conventions)")
