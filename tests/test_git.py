@@ -246,6 +246,8 @@ def test_cherry_pick_and_revert(repo: Path) -> None:
 
 
 def test_blame_and_file_history(repo: Path) -> None:
+    outside = str((repo.parent / "outside.txt").resolve())
+
     async def scenario() -> None:
         git = AsyncGitHelper(str(repo))
         blame = await git.get_blame(str(repo / "a.txt"))
@@ -255,7 +257,7 @@ def test_blame_and_file_history(repo: Path) -> None:
         assert "second" in history
         assert "first" in history
         assert "Blame unavailable" in await git.get_blame(str(repo / "nope.txt"))
-        assert "History unavailable" in await git.get_file_history("C:/outside/x.txt")
+        assert "History unavailable" in await git.get_file_history(outside)
 
     asyncio.run(scenario())
 

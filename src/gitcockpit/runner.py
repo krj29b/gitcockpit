@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import signal
@@ -109,32 +110,27 @@ def spawn_kwargs_for_process_group() -> dict[str, object]:
 async def _terminate_posix_group(proc: asyncio.subprocess.Process, grace_seconds: float) -> None:
     killpg = getattr(os, "killpg", None)
     sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-    try:
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         if killpg is not None:
             killpg(proc.pid, signal.SIGTERM)
         else:
             proc.terminate()
-    except (ProcessLookupError, PermissionError, OSError):
-        proc.terminate()
     try:
         async with asyncio.timeout(grace_seconds):
             await proc.wait()
         return
     except TimeoutError:
         pass
-    try:
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         if killpg is not None:
             killpg(proc.pid, sigkill)
         elif proc.returncode is None:
-            proc.kill()
-    except (ProcessLookupError, PermissionError, OSError):
-        if proc.returncode is None:
             proc.kill()
     await proc.wait()
 
 
 async def _terminate_windows_tree(proc: asyncio.subprocess.Process) -> None:
-    try:
+    with contextlib.suppress(OSError):
         killer = await asyncio.create_subprocess_exec(
             "taskkill",
             "/PID",
@@ -145,10 +141,9 @@ async def _terminate_windows_tree(proc: asyncio.subprocess.Process) -> None:
             stderr=asyncio.subprocess.DEVNULL,
         )
         await killer.wait()
-    except OSError:
-        pass
     if proc.returncode is None:
-        proc.kill()
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            proc.kill()
     await proc.wait()
 
 

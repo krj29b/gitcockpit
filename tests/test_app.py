@@ -584,8 +584,16 @@ def test_repo_search_tab_and_editor_open(repo: Path, monkeypatch: pytest.MonkeyP
     import subprocess
 
     ran: list[list[str]] = []
+    orig_which = shutil.which
+    monkeypatch.delenv("VISUAL", raising=False)
     monkeypatch.setenv("EDITOR", "nano")
-    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda cmd: (
+            f"/usr/bin/{cmd}" if cmd == "nano" else (None if cmd == "rg" else orig_which(cmd))
+        ),
+    )
     monkeypatch.setattr(
         subprocess,
         "run",
