@@ -42,6 +42,12 @@ from .modals import (
     TodoScannerModal,
 )
 from .namib_night import use_namib_night
+from .tasks import (
+    detect_check_command,
+    detect_tasks,
+    draft_commit_message,
+    resolve_llm_command,
+)
 
 MAX_PREVIEW_LINES = 800
 HIDDEN_DIRS = frozenset(
@@ -170,6 +176,9 @@ class GitRepoBrowserApp(App):
         self.selected_gh_issue_id: int | None = None
         self.search_hits: list[tuple[str, int, str]] = []
         self.selected_search_hit: tuple[str, int] | None = None
+        self.tasks_cache: list[dict[str, object]] = []
+        self.selected_task_idx: int | None = None
+        self.active_task_proc: asyncio.subprocess.Process | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -194,6 +203,8 @@ class GitRepoBrowserApp(App):
                             yield Button("Stage All (a)", id="btn-stage-all")
                             yield Button("Unstage All (u)", id="btn-unstage-all")
                             yield Button("Discard (x)", id="btn-discard", variant="error")
+                            yield Button("Run Checks", id="btn-run-checks")
+                            yield Static("", id="checks-badge")
                             yield Button("Commit (Shift+C)", id="btn-commit", variant="primary")
                         yield DataTable(id="status-table", cursor_type="row")
                     with TabPane("Branches", id="tab-branches"):
@@ -228,6 +239,11 @@ class GitRepoBrowserApp(App):
                             id="repo-search-input",
                         )
                         yield DataTable(id="repo-search-table", cursor_type="row")
+                    with TabPane("Tasks", id="tab-tasks"):
+                        with Horizontal(classes="toolbar"):
+                            yield Button("Run (Enter)", id="btn-run-task", variant="primary")
+                            yield Button("Cancel", id="btn-cancel-task", variant="error")
+                        yield DataTable(id="tasks-table", cursor_type="row")
                     with TabPane("Issues", id="tab-issues"):
                         with Horizontal(classes="toolbar"):
                             yield Button("+ New (n)", id="btn-new-issue", variant="primary")
@@ -261,6 +277,7 @@ class GitRepoBrowserApp(App):
         self.query_one("#stashes-table", DataTable).add_columns("Ref", "When", "Message")
         self.query_one("#tags-table", DataTable).add_columns("Tag", "Commit", "Date", "Subject")
         self.query_one("#repo-search-table", DataTable).add_columns("File", "Line", "Match")
+        self.query_one("#tasks-table", DataTable).add_columns("Source", "Task", "Command")
         self.query_one("#issues-table", DataTable).add_columns(
             "ID", "Status", "Label", "Source", "Title"
         )
@@ -309,6 +326,7 @@ class GitRepoBrowserApp(App):
             "tab-tags": "#tags-table",
             "tab-files": "#files-tree",
             "tab-search": "#repo-search-input",
+            "tab-tasks": "#tasks-table",
             "tab-issues": "#issues-table",
         }
         selector = target_map.get(active)
@@ -399,7 +417,18 @@ class GitRepoBrowserApp(App):
         self._render_branches()
         self._render_stashes()
         self._render_tags()
+        self.tasks_cache = await asyncio.to_thread(detect_tasks, self.git.repo_path)
+        self._render_tasks()
         self._render_issues()
+
+    def _render_tasks(self) -> None:
+        tbl = self.query_one("#tasks-table", DataTable)
+        tbl.clear()
+        self.selected_task_idx = None
+        for idx, task in enumerate(self.tasks_cache):
+            cmd = task["cmd"]
+            cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+            tbl.add_row(str(task["source"]), str(task["name"]), cmd_str, key=str(idx))
 
     def _render_tags(self) -> None:
         tbl = self.query_one("#tags-table", DataTable)
@@ -675,12 +704,26 @@ class GitRepoBrowserApp(App):
 
     async def action_open_commit(self) -> None:
         last = await self.git.get_last_commit_message()
+        llm_cmd = resolve_llm_command()
+
+        ai_drafter: Callable[[], Awaitable[tuple[bool, str]]] | None = None
+        if llm_cmd is not None:
+            cmd = llm_cmd
+
+            async def _draft() -> tuple[bool, str]:
+                _, diff = await self.git.run_git("diff", "--cached")
+                return await draft_commit_message(diff, cmd, self.git.repo_path)
+
+            ai_drafter = _draft
 
         def on_commit_close(result: tuple[str, bool] | None) -> None:
             if result:
                 self._perform_commit(*result)
 
-        self.push_screen(CommitModal(last), on_commit_close)
+        self.push_screen(
+            CommitModal(last, ai_drafter=ai_drafter),
+            on_commit_close,
+        )
 
     @work(exclusive=True, group="git_ops")
     async def _perform_commit(self, message: str, amend: bool = False) -> None:
@@ -1194,6 +1237,90 @@ class GitRepoBrowserApp(App):
             self.push_screen(NewIssueModal(prefill), on_issue_close)
 
         self.push_screen(TodoScannerModal(todos), on_todo_selected)
+
+    @on(DataTable.RowHighlighted, "#tasks-table")
+    def on_task_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        self.selected_task_idx = (
+            int(event.row_key.value) if event.row_key and event.row_key.value is not None else None
+        )
+
+    @on(DataTable.RowSelected, "#tasks-table")
+    def on_task_selected(self, event: DataTable.RowSelected) -> None:
+        if event.row_key and event.row_key.value is not None:
+            cmd = self.tasks_cache[int(event.row_key.value)]["cmd"]
+            if isinstance(cmd, list):
+                self._run_task_worker([str(c) for c in cmd])
+
+    @on(Button.Pressed, "#btn-run-task")
+    def btn_run_task(self) -> None:
+        if self.selected_task_idx is None:
+            self.notify("Select a task first.", severity="warning")
+            return
+        cmd = self.tasks_cache[self.selected_task_idx]["cmd"]
+        if isinstance(cmd, list):
+            self._run_task_worker([str(c) for c in cmd])
+
+    @on(Button.Pressed, "#btn-cancel-task")
+    def btn_cancel_task(self) -> None:
+        if self.active_task_proc is not None and self.active_task_proc.returncode is None:
+            self.active_task_proc.terminate()
+            self.notify("Task cancelled.", severity="warning")
+        else:
+            self.notify("No running task.", severity="warning")
+
+    @work(exclusive=True, group="task_run")
+    async def _run_task_worker(self, cmd: list[str]) -> None:
+        log = self.query_one("#detail-view", RichLog)
+        log.clear()
+        log.write(Text(f"$ {' '.join(cmd)}\n"))
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=self.git.repo_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except Exception as e:
+            log.write(Text(f"Failed to start task: {e}"))
+            return
+        self.active_task_proc = proc
+        if proc.stdout is not None:
+            while line := await proc.stdout.readline():
+                log.write(Text(line.decode("utf-8", errors="replace").rstrip()))
+        rc = await proc.wait()
+        self.active_task_proc = None
+        status = "PASS" if rc == 0 else f"FAIL (exit {rc})"
+        log.write(Text(f"\n[{status}]"))
+        self.notify(f"Task {status}", severity="information" if rc == 0 else "error")
+
+    @on(Button.Pressed, "#btn-run-checks")
+    @work(exclusive=True, group="task_run")
+    async def btn_run_checks(self) -> None:
+        cmd = detect_check_command(self.git.repo_path)
+        if not cmd:
+            self.notify("No check runner (pre-commit, ruff, pytest) detected.", severity="warning")
+            return
+        badge = self.query_one("#checks-badge", Static)
+        badge.update(" Checks: ... ")
+        log = self.query_one("#detail-view", RichLog)
+        log.clear()
+        log.write(Text(f"$ {' '.join(cmd)}\n"))
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=self.git.repo_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        stdout, _ = await proc.communicate()
+        output = stdout.decode("utf-8", errors="replace")
+        if output:
+            self._show_detail(f"$ {' '.join(cmd)}\n\n{output}")
+        passed = proc.returncode == 0
+        badge.update(" Checks: PASS " if passed else " Checks: FAIL ")
+        self.notify(
+            "Checks passed." if passed else "Checks failed.",
+            severity="information" if passed else "error",
+        )
 
     @on(Button.Pressed, "#btn-open-issue")
     def btn_open_issue(self) -> None:

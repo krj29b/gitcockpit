@@ -63,7 +63,7 @@ def _radon_gate() -> GateResult:
     name = "Radon Cyclomatic Complexity Gate (Grade A/B only)"
     t0 = time.monotonic()
     proc = subprocess.run(
-        ["uv", "run", "radon", "cc", *TARGETS, "-j"],
+        [sys.executable, "-m", "radon", "cc", *TARGETS, "-j"],
         cwd=ROOT,
         check=False,
         capture_output=True,
@@ -127,15 +127,15 @@ def _hygiene_gate() -> GateResult:
 STATIC_STEPS: tuple[GateStep, ...] = (
     _command("Ruff Format Check", ["uv", "run", "ruff", "format", "--check", *TARGETS]),
     _command("Ruff Lint & McCabe Complexity (<=10)", ["uv", "run", "ruff", "check", *TARGETS]),
-    _command("Pyright Type Check", ["uv", "run", "pyright"]),
+    _command("Pyright Type Check", [sys.executable, "-m", "pyright"]),
     GateStep("Radon Cyclomatic Complexity Gate (Grade A/B only)", _radon_gate),
     _command("Unref Dead Code Check", ["uv", "run", "unref", *TARGETS]),
     GateStep("Repo Hygiene Gate", _hygiene_gate),
 )
 
 PYTEST_CMD: tuple[str, ...] = (
-    "uv",
-    "run",
+    sys.executable,
+    "-m",
     "pytest",
     "--cov=gitcockpit",
     "--cov-report=term-missing",

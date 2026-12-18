@@ -1,0 +1,76 @@
+import asyncio
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+from gitcockpit.tasks import (
+    detect_check_command,
+    detect_tasks,
+    draft_commit_message,
+    resolve_llm_command,
+)
+
+
+def test_detect_tasks_all_sources(tmp_path: Path) -> None:
+    (tmp_path / "Makefile").write_text(".PHONY: test\ntest:\n\tpytest\n", encoding="utf-8")
+    (tmp_path / "justfile").write_text("_priv:\n\techo x\nlint:\n\truff check\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"scripts": {"build": "vite"}}', encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project.scripts]\ncli = "pkg:main"\n[tool.ruff]\nline-length = 100\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+
+    tasks = detect_tasks(tmp_path)
+    names = [(t["source"], t["name"]) for t in tasks]
+    assert ("Makefile", "test") in names
+    assert ("justfile", "lint") in names
+    assert ("justfile", "_priv") not in names
+    assert ("package.json", "build") in names
+    assert ("pyproject.toml", "cli") in names
+    assert ("pyproject.toml", "pytest") in names
+    assert ("pyproject.toml", "ruff check") in names
+
+
+def test_detect_tasks_handles_invalid_files(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text("{bad", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("bad = [", encoding="utf-8")
+    assert detect_tasks(tmp_path) == []
+
+
+def test_detect_check_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/bin/{cmd}")
+    assert detect_check_command(tmp_path) is None
+
+    (tmp_path / "tests").mkdir()
+    assert detect_check_command(tmp_path) == ["pytest", "-q"]
+
+    (tmp_path / "ruff.toml").write_text("", encoding="utf-8")
+    assert detect_check_command(tmp_path) == ["ruff", "check", "."]
+
+    (tmp_path / ".pre-commit-config.yaml").write_text("repos: []\n", encoding="utf-8")
+    assert detect_check_command(tmp_path) == ["pre-commit", "run"]
+
+
+def test_resolve_llm_and_draft_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GIT_BROWSER_LLM_CMD", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    assert resolve_llm_command() is None
+
+    monkeypatch.setenv(
+        "GIT_BROWSER_LLM_CMD",
+        f'"{sys.executable}" -c "import sys; sys.stdin.read(); print(\'feat: drafted\')"',
+    )
+    cmd = resolve_llm_command()
+    assert cmd is not None
+
+    async def scenario() -> None:
+        ok, msg = await draft_commit_message("", cmd, str(tmp_path))
+        assert not ok
+        ok, msg = await draft_commit_message("+hello", cmd, str(tmp_path))
+        assert ok
+        assert msg == "feat: drafted"
+
+    asyncio.run(scenario())

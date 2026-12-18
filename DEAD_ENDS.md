@@ -13,6 +13,10 @@ Add new entries at the top.
 
 ---
 
+### Windows tool launchers in an existing virtual environment  (2026-12-18)
+- **Tried:** ran the quality gate with the existing editable install and the original `uv run pyright` and `uv run radon` steps.
+- **Result:** both launchers reported `uv trampoline failed to canonicalize script path`. A fresh temporary uv project environment passed both checks.
+- **Decision:** when diagnosing this launcher error, use a fresh `UV_PROJECT_ENVIRONMENT` to verify the locked tools without replacing the developer's environment.
 
 ### Python 3.10 support with the strict gate  (2026-12-16)
 - **Tried:** `requires-python >=3.10` plus `unref` in the dev group.

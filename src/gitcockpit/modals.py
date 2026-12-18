@@ -1,6 +1,8 @@
 """Modal dialogs: branch create/delete, commit, new issue."""
 
-from textual import on
+from collections.abc import Awaitable, Callable
+
+from textual import on, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
@@ -237,9 +239,14 @@ class CommitModal(ModalScreen[tuple[str, bool] | None]):
     }
     """
 
-    def __init__(self, last_message: str = "") -> None:
+    def __init__(
+        self,
+        last_message: str = "",
+        ai_drafter: Callable[[], Awaitable[tuple[bool, str]]] | None = None,
+    ) -> None:
         super().__init__()
         self.last_message = last_message
+        self.ai_drafter = ai_drafter
         self._draft = ""
 
     def compose(self) -> ComposeResult:
@@ -249,6 +256,7 @@ class CommitModal(ModalScreen[tuple[str, bool] | None]):
             yield TextArea(id="commit-msg")
             yield Checkbox("Amend last commit", id="commit-amend")
             with Horizontal(id="commit-buttons"):
+                yield Button("Draft with AI", id="draft-ai", disabled=self.ai_drafter is None)
                 yield Button("Cancel", variant="default", id="cancel")
                 yield Button("Commit", variant="primary", id="submit-commit")
 
@@ -267,6 +275,22 @@ class CommitModal(ModalScreen[tuple[str, bool] | None]):
             area.text = self.last_message
         else:
             area.text = self._draft
+
+    @on(Button.Pressed, "#draft-ai")
+    @work(exclusive=True)
+    async def handle_draft_ai(self) -> None:
+        if self.ai_drafter is None:
+            return
+        btn = self.query_one("#draft-ai", Button)
+        btn.disabled = True
+        try:
+            ok, result = await self.ai_drafter()
+            if ok:
+                self.query_one("#commit-msg", TextArea).text = result
+            else:
+                self.notify(f"AI draft failed: {result}", severity="error")
+        finally:
+            btn.disabled = False
 
     @on(Button.Pressed, "#submit-commit")
     def handle_submit(self) -> None:

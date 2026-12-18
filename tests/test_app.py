@@ -2,7 +2,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from textual.widgets import Button, Checkbox, DataTable, Input, TabbedContent, TextArea
+from textual.widgets import Button, Checkbox, DataTable, Input, Static, TabbedContent, TextArea
 
 from gitcockpit.app import GitRepoBrowserApp
 from gitcockpit.modals import (
@@ -636,5 +636,72 @@ def test_todo_scanner_promotes_to_issue(repo: Path) -> None:
             await pilot.click("#create")
             await pilot.pause(0.5)
             assert len(app.issue_store.load()) == 1
+
+    asyncio.run(scenario())
+
+
+def test_tasks_tab_and_precommit_checks(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    (repo / "Makefile").write_text("hello:\n\techo hi\n", encoding="utf-8")
+    (repo / "ruff.toml").write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        "gitcockpit.app.detect_check_command",
+        lambda _p: [sys.executable, "-c", "print('ok')"],
+    )
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(2.5)
+            assert app.tasks_cache
+            app.tasks_cache = [
+                {
+                    "source": "Makefile",
+                    "name": "hello",
+                    "cmd": [sys.executable, "-c", "print('task-ok')"],
+                }
+            ]
+            app._render_tasks()
+            app.query_one("#tabs", TabbedContent).active = "tab-tasks"
+            await pilot.pause(0.3)
+            app.query_one("#tasks-table", DataTable).focus()
+            await pilot.press("down", "up")
+            await pilot.pause(0.3)
+            app.query_one("#btn-run-task", Button).press()
+            await pilot.pause(1)
+
+            app.query_one("#tabs", TabbedContent).active = "tab-status"
+            await pilot.pause(0.3)
+            app.query_one("#btn-run-checks", Button).press()
+            await pilot.pause(1)
+            badge = app.query_one("#checks-badge", Static).render()
+            assert "PASS" in str(badge)
+
+    asyncio.run(scenario())
+
+
+def test_commit_modal_draft_with_ai(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    monkeypatch.setenv(
+        "GIT_BROWSER_LLM_CMD",
+        f'"{sys.executable}" -c "import sys; sys.stdin.read(); print(\'feat: ai\')"',
+    )
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            await app.git.toggle_stage(" M", "a.txt")
+            await pilot.press("C")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, CommitModal)
+            assert not app.screen.query_one("#draft-ai", Button).disabled
+            await pilot.click("#draft-ai")
+            await pilot.pause(1)
+            assert app.screen.query_one("#commit-msg", TextArea).text.strip() == "feat: ai"
+            await pilot.click("#cancel")
+            await pilot.pause(0.3)
 
     asyncio.run(scenario())
