@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 from pathlib import Path
 
 # Force untranslated git output so parsed text (e.g. "ahead 1", "no upstream branch") is stable.
@@ -163,6 +164,45 @@ class AsyncGitHelper:
     async def show_tag(self, name: str) -> str:
         ok, out = await self.run_git("show", name)
         return out if ok else f"Error loading tag {name}:\n{out}"
+
+    async def search_repo(self, query: str) -> list[tuple[str, int, str]]:
+        """Full-text search using ripgrep if available, otherwise git grep."""
+        q = query.strip()
+        if not q:
+            return []
+        if shutil.which("rg"):
+            proc = await asyncio.create_subprocess_exec(
+                "rg",
+                "--vimgrep",
+                "--no-heading",
+                "--max-count",
+                "200",
+                "--",
+                q,
+                cwd=self.repo_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await proc.communicate()
+            if proc.returncode not in (0, 1):
+                return []
+            return self._parse_grep_lines(stdout.decode("utf-8", errors="replace"), has_col=True)
+        ok, out = await self.run_git("grep", "-n", "--", q)
+        return self._parse_grep_lines(out, has_col=False) if ok and out else []
+
+    async def scan_todos(self) -> list[tuple[str, int, str]]:
+        ok, out = await self.run_git("grep", "-n", "-E", r"(TODO|FIXME|HACK):?")
+        return self._parse_grep_lines(out, has_col=False) if ok and out else []
+
+    @staticmethod
+    def _parse_grep_lines(text: str, *, has_col: bool) -> list[tuple[str, int, str]]:
+        hits: list[tuple[str, int, str]] = []
+        splits = 3 if has_col else 2
+        for line in text.splitlines():
+            parts = line.split(":", splits)
+            if len(parts) == splits + 1 and parts[1].isdigit():
+                hits.append((parts[0], int(parts[1]), parts[-1].strip()))
+        return hits
 
     def _rel(self, filepath: str) -> str:
         try:

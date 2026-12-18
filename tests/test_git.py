@@ -333,3 +333,28 @@ def test_merge_success_and_reset_modes(repo: Path) -> None:
         assert [c["subject"] for c in await git.get_commits(5)] == ["first"]
 
     asyncio.run(scenario())
+
+
+def test_search_repo_and_scan_todos(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    from conftest import run_git
+
+    (repo / "notes.py").write_text("# TODO: first\n# FIXME: second\n", encoding="utf-8")
+    run_git(repo, "add", "notes.py")
+    run_git(repo, "commit", "-m", "add notes")
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        assert await git.search_repo("   ") == []
+        todos = await git.scan_todos()
+        assert [(p, ln) for p, ln, _ in todos] == [("notes.py", 1), ("notes.py", 2)]
+
+        hits = await git.search_repo("FIXME")
+        assert hits and hits[0][:2] == ("notes.py", 2)
+
+        monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+        fallback_hits = await git.search_repo("FIXME")
+        assert fallback_hits and fallback_hits[0][:2] == ("notes.py", 2)
+
+    asyncio.run(scenario())

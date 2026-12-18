@@ -14,6 +14,7 @@ from gitcockpit.modals import (
     NewStashModal,
     NewTagModal,
     ResetModal,
+    TodoScannerModal,
 )
 
 
@@ -572,5 +573,68 @@ def test_open_gh_issue_in_browser(repo: Path, monkeypatch: pytest.MonkeyPatch) -
             await pilot.press("o")
             await pilot.pause(0.5)
             assert calls == [("gh", "issue", "view", "42", "--web")]
+
+    asyncio.run(scenario())
+
+
+def test_repo_search_tab_and_editor_open(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+    import shutil
+    import subprocess
+
+    ran: list[list[str]] = []
+    monkeypatch.setenv("EDITOR", "nano")
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, check=False: ran.append(list(cmd)),
+    )
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            app.query_one("#tabs", TabbedContent).active = "tab-search"
+            await pilot.pause(0.3)
+            inp = app.query_one("#repo-search-input", Input)
+            inp.value = "two"
+            inp.focus()
+            await pilot.press("enter")
+            await pilot.pause(1)
+            assert app.search_hits
+            assert app.selected_search_hit is not None
+            await pilot.press("e")
+            await pilot.pause(0.5)
+            assert ran and ran[0][0] == "nano"
+            assert any(arg.startswith("+") for arg in ran[0])
+
+    asyncio.run(scenario())
+
+
+def test_todo_scanner_promotes_to_issue(repo: Path) -> None:
+    from conftest import run_git
+
+    (repo / "todo.py").write_text("# TODO: refactor this\n", encoding="utf-8")
+    run_git(repo, "add", "todo.py")
+    run_git(repo, "commit", "-m", "add todo")
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause(1)
+            app.query_one("#tabs", TabbedContent).active = "tab-issues"
+            await pilot.pause(0.3)
+            app.query_one("#btn-scan-todos", Button).press()
+            await pilot.pause(1)
+            assert isinstance(app.screen, TodoScannerModal)
+            await pilot.click("#promote")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, NewIssueModal)
+            assert "TODO" in app.screen.query_one("#issue-title", Input).value
+            await pilot.click("#create")
+            await pilot.pause(0.5)
+            assert len(app.issue_store.load()) == 1
 
     asyncio.run(scenario())

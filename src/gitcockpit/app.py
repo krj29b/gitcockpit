@@ -2,6 +2,10 @@
 
 import asyncio
 import json
+import os
+import shlex
+import shutil
+import subprocess
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 
@@ -35,6 +39,7 @@ from .modals import (
     NewStashModal,
     NewTagModal,
     ResetModal,
+    TodoScannerModal,
 )
 from .namib_night import use_namib_night
 
@@ -163,6 +168,8 @@ class GitRepoBrowserApp(App):
         self.issues_cache: list[dict] = []
         self.selected_issue_id: int | None = None
         self.selected_gh_issue_id: int | None = None
+        self.search_hits: list[tuple[str, int, str]] = []
+        self.selected_search_hit: tuple[str, int] | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -215,6 +222,12 @@ class GitRepoBrowserApp(App):
                         yield DataTable(id="stashes-table", cursor_type="row")
                     with TabPane("Files", id="tab-files"):
                         yield RepoDirectoryTree(self.git.repo_path, id="files-tree")
+                    with TabPane("Search", id="tab-search"):
+                        yield Input(
+                            placeholder="Search repository (Enter)...",
+                            id="repo-search-input",
+                        )
+                        yield DataTable(id="repo-search-table", cursor_type="row")
                     with TabPane("Issues", id="tab-issues"):
                         with Horizontal(classes="toolbar"):
                             yield Button("+ New (n)", id="btn-new-issue", variant="primary")
@@ -222,6 +235,7 @@ class GitRepoBrowserApp(App):
                             yield Button("Delete (x)", id="btn-delete-issue", variant="error")
                             yield Button("Toggle Open/Closed", id="btn-toggle-issue")
                             yield Button("Open (o)", id="btn-open-issue")
+                            yield Button("Scan TODOs", id="btn-scan-todos")
                             yield Button("Sync GitHub (gh)", id="btn-sync-gh")
                         yield DataTable(id="issues-table", cursor_type="row")
             with Vertical(id="right-pane"):
@@ -246,6 +260,7 @@ class GitRepoBrowserApp(App):
         )
         self.query_one("#stashes-table", DataTable).add_columns("Ref", "When", "Message")
         self.query_one("#tags-table", DataTable).add_columns("Tag", "Commit", "Date", "Subject")
+        self.query_one("#repo-search-table", DataTable).add_columns("File", "Line", "Match")
         self.query_one("#issues-table", DataTable).add_columns(
             "ID", "Status", "Label", "Source", "Title"
         )
@@ -257,7 +272,12 @@ class GitRepoBrowserApp(App):
         else:
             tabs.hide_tab("tab-issues")
 
-    def _show_detail(self, content: str, lexer: str | None = None) -> None:
+    def _show_detail(
+        self,
+        content: str,
+        lexer: str | None = None,
+        highlight_lines: set[int] | None = None,
+    ) -> None:
         lines = content.splitlines()
         if len(lines) > MAX_PREVIEW_LINES:
             content = (
@@ -267,7 +287,15 @@ class GitRepoBrowserApp(App):
         log = self.query_one("#detail-view", RichLog)
         log.clear()
         if lexer:
-            log.write(Syntax(content, lexer, theme="monokai", line_numbers=True))
+            log.write(
+                Syntax(
+                    content,
+                    lexer,
+                    theme="monokai",
+                    line_numbers=True,
+                    highlight_lines=highlight_lines,
+                )
+            )
         else:
             log.write(Text(content))
 
@@ -280,6 +308,7 @@ class GitRepoBrowserApp(App):
             "tab-stashes": "#stashes-table",
             "tab-tags": "#tags-table",
             "tab-files": "#files-tree",
+            "tab-search": "#repo-search-input",
             "tab-issues": "#issues-table",
         }
         selector = target_map.get(active)
@@ -920,9 +949,47 @@ class GitRepoBrowserApp(App):
         self._render_issues()
         self.notify(f"Toggled status for local issue #{self.selected_issue_id}.")
 
-    def action_edit_issue(self) -> None:
-        if not self.issues_enabled or not self._on_tab("tab-issues"):
+    @on(Input.Submitted, "#repo-search-input")
+    @work(exclusive=True, group="search")
+    async def on_repo_search_submitted(self, event: Input.Submitted) -> None:
+        query = event.value.strip()
+        tbl = self.query_one("#repo-search-table", DataTable)
+        tbl.clear()
+        self.selected_search_hit = None
+        self.search_hits = await self.git.search_repo(query)
+        for idx, (path, line_num, text) in enumerate(self.search_hits):
+            tbl.add_row(path, str(line_num), text, key=str(idx))
+        if self.search_hits:
+            tbl.focus()
+        elif query:
+            self.notify(f"No matches for '{query}'.")
+
+    @on(DataTable.RowHighlighted, "#repo-search-table")
+    @work(exclusive=True, group="detail")
+    async def on_repo_search_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if not event.row_key or event.row_key.value is None:
+            self.selected_search_hit = None
             return
+        rel_path, line_num, _ = self.search_hits[int(event.row_key.value)]
+        self.selected_search_hit = (rel_path, line_num)
+        full_path = Path(self.git.repo_path) / rel_path
+        try:
+            content = await asyncio.to_thread(
+                full_path.read_text, encoding="utf-8", errors="replace"
+            )
+            lexer = Syntax.guess_lexer(str(full_path), code=content)
+            self._show_detail(content, lexer=lexer, highlight_lines={line_num})
+        except Exception as e:
+            self._show_detail(f"Could not read {rel_path}:\n{e}")
+
+    def action_edit_issue(self) -> None:
+        if any(self._on_tab(t) for t in ("tab-files", "tab-status", "tab-search")):
+            self._open_in_editor()
+            return
+        if self.issues_enabled and self._on_tab("tab-issues"):
+            self._edit_selected_issue()
+
+    def _edit_selected_issue(self) -> None:
         if self.selected_issue_id is None:
             self.notify("Select a local issue first.", severity="warning")
             return
@@ -1068,6 +1135,65 @@ class GitRepoBrowserApp(App):
     @on(Button.Pressed, "#btn-toggle-issue")
     def btn_toggle_issue(self) -> None:
         self.action_toggle_issue_state()
+
+    def _resolve_editor_target(self) -> tuple[Path, int | None] | None:
+        if self._on_tab("tab-files") and self.selected_file and self.selected_file.is_file():
+            return self.selected_file, None
+        if self._on_tab("tab-status") and self.selected_status_path:
+            path = Path(self.git.repo_path) / self.selected_status_path
+            return (path, None) if path.is_file() else None
+        if self._on_tab("tab-search") and self.selected_search_hit:
+            rel_path, line_num = self.selected_search_hit
+            path = Path(self.git.repo_path) / rel_path
+            return (path, line_num) if path.is_file() else None
+        return None
+
+    def _open_in_editor(self) -> None:
+        target = self._resolve_editor_target()
+        if target is None:
+            self.notify("Select a file first.", severity="warning")
+            return
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        parts = shlex.split(editor)
+        if not parts or shutil.which(parts[0]) is None:
+            self.notify(f"Editor '{editor}' not found.", severity="warning")
+            return
+        filepath, line_num = target
+        cmd = list(parts)
+        if line_num is not None and Path(parts[0]).stem.lower() in {"vi", "vim", "nvim", "nano"}:
+            cmd.append(f"+{line_num}")
+        cmd.append(str(filepath))
+        with self.suspend():
+            subprocess.run(cmd, check=False)  # noqa: S603
+        self.refresh_all_data()
+
+    @on(Button.Pressed, "#btn-scan-todos")
+    @work(exclusive=True)
+    async def btn_scan_todos(self) -> None:
+        todos = await self.git.scan_todos()
+        if not todos:
+            self.notify("No TODO/FIXME/HACK comments found.")
+            return
+
+        def on_todo_selected(hit: tuple[str, int, str] | None) -> None:
+            if not hit:
+                return
+            rel_path, line_num, text = hit
+            prefill = {
+                "title": text[:80],
+                "label": "task",
+                "body": f"Found at {rel_path}:{line_num}\n\n{text}",
+            }
+
+            def on_issue_close(result: dict[str, str] | None) -> None:
+                if result:
+                    self.issue_store.add_issue(result["title"], result["body"], result["label"])
+                    self._render_issues()
+                    self.notify(f"Created issue: {result['title']}")
+
+            self.push_screen(NewIssueModal(prefill), on_issue_close)
+
+        self.push_screen(TodoScannerModal(todos), on_todo_selected)
 
     @on(Button.Pressed, "#btn-open-issue")
     def btn_open_issue(self) -> None:

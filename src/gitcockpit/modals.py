@@ -4,7 +4,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, Input, Label, Static, TextArea
+from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static, TextArea
 
 
 class NewBranchModal(ModalScreen[str | None]):
@@ -452,3 +452,64 @@ class ResetModal(ModalScreen[str | None]):
     @on(Button.Pressed, "#reset-hard")
     def handle_hard(self) -> None:
         self.dismiss("hard")
+
+
+class TodoScannerModal(ModalScreen[tuple[str, int, str] | None]):
+    CSS = """
+    TodoScannerModal {
+        align: center middle;
+    }
+    #todo-dialog {
+        width: 90;
+        height: 28;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #todo-table {
+        height: 1fr;
+        margin-top: 1;
+    }
+    #todo-buttons {
+        align: right middle;
+        height: 3;
+        margin-top: 1;
+    }
+    #todo-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(self, todos: list[tuple[str, int, str]]) -> None:
+        super().__init__()
+        self.todos = todos
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="todo-dialog"):
+            yield Static(f"Found {len(self.todos)} TODO / FIXME / HACK comments")
+            yield DataTable(id="todo-table", cursor_type="row")
+            with Horizontal(id="todo-buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button("Promote to Issue", variant="primary", id="promote")
+
+    def on_mount(self) -> None:
+        tbl = self.query_one("#todo-table", DataTable)
+        tbl.add_columns("File", "Line", "Comment")
+        for idx, (path, line_num, text) in enumerate(self.todos):
+            tbl.add_row(path, str(line_num), text, key=str(idx))
+        tbl.focus()
+
+    @on(DataTable.RowSelected, "#todo-table")
+    def handle_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.row_key and event.row_key.value is not None:
+            self.dismiss(self.todos[int(event.row_key.value)])
+
+    @on(Button.Pressed, "#cancel")
+    def handle_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#promote")
+    def handle_promote(self) -> None:
+        tbl = self.query_one("#todo-table", DataTable)
+        if tbl.cursor_row is not None and 0 <= tbl.cursor_row < len(self.todos):
+            self.dismiss(self.todos[tbl.cursor_row])

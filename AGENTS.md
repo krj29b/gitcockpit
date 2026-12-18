@@ -62,6 +62,7 @@ Record every suppression (tool, rule, scope, rationale) here in the same commit 
 | ruff | `RUF012` | `src/gitcockpit/app.py`, `modals.py` | Textual `BINDINGS`/`CSS` are class attributes by design. |
 | ruff | `S101,S603,S607,ANN` | `tests/**` | Tests use asserts, call `git` directly, and skip annotations. |
 | ruff | `S603,S607` | `scripts/quality_gate.py` | Runs fixed local tools without a shell. |
+| ruff | `S603` | `src/gitcockpit/app.py` (`_open_in_editor`) | Launches `$VISUAL`/`$EDITOR` interactively inside `self.suspend()` without a shell. |
 | unref | `used-names = on_*, action_*, btn_*, handle_*` | whole project | Textual dispatches handlers by naming convention. |
 
 ## Rules for agents
