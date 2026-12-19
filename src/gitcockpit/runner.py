@@ -8,7 +8,7 @@ import os
 import shutil
 import signal
 import subprocess
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -165,21 +165,47 @@ async def read_stream_bounded(
     stream: asyncio.StreamReader | None,
     max_bytes: int,
 ) -> BoundedOutput:
-    """Read up to max_bytes from an async stream without buffering unbounded output."""
+    """Keep only the prefix, but drain to EOF so a full pipe cannot block the child."""
+    data = bytearray()
+    truncated = False
+    if stream is not None:
+        while chunk := await stream.read(_READ_CHUNK_SIZE):
+            remaining = max_bytes - len(data)
+            data.extend(chunk[:remaining])
+            truncated |= len(chunk) > remaining
+    return BoundedOutput(bytes(data), truncated)
+
+
+async def iter_bounded_lines(
+    stream: asyncio.StreamReader | None, max_bytes: int
+) -> AsyncIterator[bytes | None]:
+    """Split chunks on LF without StreamReader's line limit. None marks overflow."""
     if stream is None:
-        return BoundedOutput(data=b"", truncated=False)
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        remaining = (max_bytes + 1) - total
-        chunk = await stream.read(min(_READ_CHUNK_SIZE, remaining))
-        if not chunk:
-            return BoundedOutput(data=b"".join(chunks), truncated=False)
-        chunks.append(chunk)
-        total += len(chunk)
-        if total > max_bytes:
-            joined = b"".join(chunks)[:max_bytes]
-            return BoundedOutput(data=joined, truncated=True)
+        return
+    pending = bytearray()
+    remaining = max_bytes
+    while chunk := await stream.read(_READ_CHUNK_SIZE):
+        first, *parts = chunk[:remaining].split(b"\n")
+        pending.extend(first)
+        for part in parts:
+            yield bytes(pending).removesuffix(b"\r")
+            pending = bytearray(part)
+        remaining -= len(chunk)
+        if remaining < 0:
+            break
+    if pending:
+        yield bytes(pending)
+    if remaining < 0:
+        yield None
+
+
+async def stop_and_drain(proc: asyncio.subprocess.Process) -> None:
+    """Reap a child after abandoning its readers, even if a pipe is paused."""
+    await asyncio.gather(
+        terminate_process_tree(proc),
+        read_stream_bounded(proc.stdout, 0),
+        read_stream_bounded(proc.stderr, 0),
+    )
 
 
 def check_runner_available(cmd: list[str]) -> str | None:
@@ -197,25 +223,17 @@ async def _read_lines_bounded(
     max_bytes: int,
     on_line: Callable[[str], object] | None,
 ) -> tuple[str, bool]:
-    if stream is None:
-        return "", False
     lines: list[str] = []
-    total_bytes = 0
     truncated = False
-    while raw_line := await stream.readline():
-        total_bytes += len(raw_line)
-        if total_bytes > max_bytes:
+    async for raw_line in iter_bounded_lines(stream, max_bytes):
+        if raw_line is None:
             truncated = True
-            break
-        text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            text = f"... [Output truncated at {max_bytes // 1024} KiB]"
+        else:
+            text = raw_line.decode("utf-8", errors="replace")
         lines.append(text)
         if on_line is not None:
             on_line(text)
-    if truncated:
-        notice = f"... [Output truncated at {max_bytes // 1024} KiB]"
-        lines.append(notice)
-        if on_line is not None:
-            on_line(notice)
     return "\n".join(lines), truncated
 
 
@@ -296,8 +314,8 @@ class ProcessCoordinator:
         output = ""
         try:
             output, truncated = await _read_lines_bounded(proc.stdout, max_bytes, on_line)
-            if truncated and proc.returncode is None:
-                await terminate_process_tree(proc)
+            if truncated:
+                await stop_and_drain(proc)
             else:
                 await proc.wait()
             return RunResult(
@@ -306,11 +324,8 @@ class ProcessCoordinator:
                 cancelled=self._cancel_requested,
                 truncated=truncated,
             )
-        except asyncio.CancelledError:
-            await terminate_process_tree(proc)
-            raise
         finally:
             if proc.returncode is None:
-                await terminate_process_tree(proc)
+                await stop_and_drain(proc)
             if self._proc is proc:
                 self._proc = None

@@ -180,6 +180,7 @@ class GitRepoBrowserApp(App):
         self.commits_cache: list[dict[str, str]] = []
         self.branches_cache: list[dict[str, str]] = []
         self.current_branch: str = ""
+        self.current_head_oid = ""
         self.selected_branch: str | None = None
         self.selected_commit: str | None = None
         self.selected_file: Path | None = None
@@ -208,7 +209,7 @@ class GitRepoBrowserApp(App):
         self._prompted_legacy_paths: set[Path] = set()
         self._git_op_lock = asyncio.Lock()
         self._issue_op_lock = asyncio.Lock()
-        self._last_checks_state: tuple[str, tuple[tuple[str, str], ...]] | None = None
+        self._checks_generation = 0
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -327,6 +328,9 @@ class GitRepoBrowserApp(App):
         lexer: str | None = None,
         highlight_lines: set[int] | None = None,
     ) -> None:
+        # A preview can finish while Textual is dismantling the screen.
+        if not self.is_running:
+            return
         bounded, _ = truncate_preview_text(content, max_lines=MAX_PREVIEW_LINES)
         log = self.query_one("#detail-view", RichLog)
         log.clear()
@@ -412,11 +416,8 @@ class GitRepoBrowserApp(App):
             self.query_one(selector, Button).disabled = not enabled
 
     def _invalidate_checks_badge(self) -> None:
-        self._last_checks_state = None
+        self._checks_generation += 1
         self.query_one("#checks-badge", Static).update("")
-
-    def _status_signature(self) -> tuple[tuple[str, str], ...]:
-        return tuple(sorted((e.path, e.status) for e in self.status_entries.values()))
 
     # -----------------------------------------------------------------
     # Search Bar Handlers
@@ -499,8 +500,8 @@ class GitRepoBrowserApp(App):
             def on_confirm(ok: bool | None, path: Path = legacy) -> None:
                 if ok:
                     self._run_issue_mutation(
-                        f"Migrated issues from {path.name}",
                         lambda: self._migrate_and_load(path),
+                        refresh=True,
                     )
 
             self.push_screen(
@@ -523,8 +524,17 @@ class GitRepoBrowserApp(App):
 
     @work(exclusive=True, group="refresh")
     async def refresh_all_data(self) -> None:
+        # A Git operation can queue a refresh as the screen is being dismantled.
+        if not self.is_running:
+            return
+        # Contents can change without changing the porcelain status codes.
+        self._invalidate_checks_badge()
         ctx = await self.git.resolve_context()
-        self.issue_store.configure(git_dir=ctx.git_dir, worktree_root=ctx.worktree_root)
+        await asyncio.to_thread(
+            self.issue_store.configure, git_dir=ctx.git_dir, worktree_root=ctx.worktree_root
+        )
+        if not self.is_running:
+            return
         if not ctx.is_work_tree:
             self._handle_unavailable_repo(ctx)
             return
@@ -554,7 +564,10 @@ class GitRepoBrowserApp(App):
             asyncio.to_thread(self._load_local_issues_sync),
         )
 
+        if not self.is_running:
+            return
         self.current_branch = branch
+        self.current_head_oid = head_hash
         self.in_progress_ops = in_progress
         self.tags_cache = tags
         self.stashes_cache = stashes
@@ -564,18 +577,12 @@ class GitRepoBrowserApp(App):
         self.local_issues_cache = local_issues
         self.issues_load_error = issue_err
 
-        self._update_checks_validity(head_hash, status_result)
         self._update_top_bar(repo_name, branch, branches)
         self._render_all_tabs(status_result)
         self._notify_refresh_warnings(task_warnings, issue_err)
-        self._maybe_prompt_legacy_migration(self.issue_store.find_legacy_paths(ctx.launch_path))
-
-    def _update_checks_validity(self, head_hash: str, status_result: StatusResult) -> None:
-        sig = tuple(sorted((e.path, e.status) for e in status_result.entries))
-        if self._last_checks_state is not None and (
-            not status_result.ok or self._last_checks_state != (head_hash, sig)
-        ):
-            self._invalidate_checks_badge()
+        legacy_paths = await asyncio.to_thread(self.issue_store.find_legacy_paths, ctx.launch_path)
+        if self.is_running:
+            self._maybe_prompt_legacy_migration(legacy_paths)
 
     def _update_top_bar(self, repo_name: str, branch: str, branches: list[dict[str, str]]) -> None:
         issue_badge = "ON" if self.issues_enabled else "OFF"
@@ -1091,6 +1098,10 @@ class GitRepoBrowserApp(App):
             self.notify("Select a branch first.", severity="warning")
             return
         expected_head = self.current_branch
+        expected_oid = self.current_head_oid
+        if not expected_oid:
+            self.notify("Cannot verify HEAD. Refresh before continuing.", severity="warning")
+            return
         if target == expected_head:
             self.notify(f"Cannot {verb.lower()} a branch into itself.", severity="error")
             return
@@ -1103,13 +1114,17 @@ class GitRepoBrowserApp(App):
             )
 
             def op() -> Awaitable[tuple[bool, str]]:
-                return self.git.rebase(target, expected_head=expected_head)
+                return self.git.rebase(
+                    target, expected_head=expected_head, expected_oid=expected_oid
+                )
         else:
             title = f"Merge '{target}' into '{expected_head}'?"
             detail = f"Merge '{target}' into current branch '{expected_head}'."
 
             def op() -> Awaitable[tuple[bool, str]]:
-                return self.git.merge(target, expected_head=expected_head)
+                return self.git.merge(
+                    target, expected_head=expected_head, expected_oid=expected_oid
+                )
 
         def on_confirm(ok: bool | None) -> None:
             if ok:
@@ -1275,6 +1290,8 @@ class GitRepoBrowserApp(App):
     async def _run_issue_mutation(
         self,
         op: Callable[[], tuple[list[dict], str]],
+        *,
+        refresh: bool = False,
     ) -> None:
         async with self._issue_op_lock:
             try:
@@ -1286,6 +1303,8 @@ class GitRepoBrowserApp(App):
             self.issues_load_error = None
             self._render_issues()
             self.notify(message)
+            if refresh:
+                self.refresh_all_data()
 
     def _op_add_issue(self, title: str, body: str, label: str) -> tuple[list[dict], str]:
         self.issue_store.add_issue(title, body, label)
@@ -1681,6 +1700,7 @@ class GitRepoBrowserApp(App):
     async def _run_task_worker(self, cmd: list[str]) -> None:
         log = self.query_one("#detail-view", RichLog)
         log.clear()
+        self._invalidate_checks_badge()
         log.write(Text(f"$ {format_command(cmd)}\n"))
         result = await self.process_coordinator.run(
             cmd,
@@ -1711,6 +1731,7 @@ class GitRepoBrowserApp(App):
     @work(exclusive=True, group="task_run")
     async def _run_checks_worker(self, cmd: list[str]) -> None:
         badge = self.query_one("#checks-badge", Static)
+        generation = self._checks_generation
         badge.update(" Checks: ... ")
         log = self.query_one("#detail-view", RichLog)
         log.clear()
@@ -1725,11 +1746,12 @@ class GitRepoBrowserApp(App):
             self._show_detail(f"$ {format_command(cmd)}\n\n{result.output}")
         if result.cancelled:
             badge.update("")
-            self._last_checks_state = None
+            return
+        if generation != self._checks_generation:
+            self.notify("Repository refreshed during checks. Run checks again.", severity="warning")
             return
         passed = result.returncode == 0
         badge.update(" Checks: PASS " if passed else " Checks: FAIL ")
-        self._last_checks_state = (await self.git.get_head_hash(), self._status_signature())
         self.notify(
             "Checks passed." if passed else "Checks failed.",
             severity="information" if passed else "error",

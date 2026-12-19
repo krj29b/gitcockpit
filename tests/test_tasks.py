@@ -93,3 +93,19 @@ def test_resolve_llm_and_draft_commit(tmp_path: Path, monkeypatch: pytest.Monkey
         assert "not found" in err_missing
 
     asyncio.run(scenario())
+
+
+def test_ai_drains_both_pipes(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        script = "import sys; sys.stdin.read(); sys.stderr.write('e'*2000000); "
+        async with asyncio.timeout(15):
+            ok, text = await draft_commit_message(
+                "+diff", [sys.executable, "-c", script + "print('short')"], str(tmp_path)
+            )
+            assert ok and text == "short"
+            ok, text = await draft_commit_message(
+                "+diff", [sys.executable, "-c", script + "print('x'*2000000)"], str(tmp_path)
+            )
+            assert not ok and "output limit" in text
+
+    asyncio.run(scenario())

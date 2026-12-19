@@ -16,15 +16,15 @@ def test_store_uses_git_dir_when_present(repo: Path) -> None:
     assert store.store_path == (repo / ".git" / "local_issues.json").resolve()
 
 
-def test_store_disabled_outside_git_repo(tmp_path: Path) -> None:
-    store = LocalIssueStore(str(tmp_path))
+def test_store_disabled_outside_git_repo(non_repo: Path) -> None:
+    store = LocalIssueStore(str(non_repo))
     assert not store.is_available
     assert store.store_path is None
     with pytest.raises(IssueStoreUnavailableError):
         store.load()
     with pytest.raises(IssueStoreUnavailableError):
         store.add_issue("Blocked", "no repo")
-    assert not (tmp_path / "local_issues.json").exists()
+    assert not (non_repo / "local_issues.json").exists()
 
 
 def test_add_and_toggle_roundtrip(repo: Path) -> None:
@@ -173,3 +173,25 @@ def test_overlapping_issue_writes_are_serialized(repo: Path) -> None:
     issues = store.load()
     assert len(issues) == 18
     assert len({i["id"] for i in issues}) == 18
+
+
+def test_independent_store_writers_share_transaction_lock(repo: Path) -> None:
+    import threading
+    import time
+
+    class SlowStore(LocalIssueStore):
+        def _load_unlocked(self):
+            rows = super()._load_unlocked()
+            time.sleep(0.1)
+            return rows
+
+    ready = threading.Barrier(2)
+
+    def write(title: str):
+        store = SlowStore(repo)
+        ready.wait(timeout=5)
+        return store.add_issue(title, "")["id"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(write, ["one", "two"])) == [1, 2]
+    assert {issue["title"] for issue in LocalIssueStore(repo).load()} == {"one", "two"}

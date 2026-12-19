@@ -6,25 +6,14 @@ import pytest
 from gitcockpit.git import AsyncGitHelper
 
 
-@pytest.fixture(autouse=True)
-def git_identity(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var, value in {
-        "GIT_AUTHOR_NAME": "Test",
-        "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "Test",
-        "GIT_COMMITTER_EMAIL": "test@example.com",
-    }.items():
-        monkeypatch.setenv(var, value)
-
-
-def test_repo_detection_and_name(repo: Path, tmp_path: Path) -> None:
+def test_repo_detection_and_name(repo: Path, non_repo: Path) -> None:
     async def scenario() -> None:
         git = AsyncGitHelper(str(repo))
         assert await git.is_git_repo()
         assert await git.get_repo_name() == "demo"
         assert await git.get_current_branch() == "main"
-        assert not await AsyncGitHelper(str(tmp_path)).is_git_repo()
-        assert await AsyncGitHelper(str(tmp_path / "missing")).get_repo_name() == "missing"
+        assert not await AsyncGitHelper(str(non_repo)).is_git_repo()
+        assert await AsyncGitHelper(str(non_repo / "missing")).get_repo_name() == "missing"
 
     asyncio.run(scenario())
 
@@ -309,7 +298,7 @@ def _diverge(repo: Path) -> None:
     run_git(repo, "switch", "main")
 
 
-def test_merge_rebase_conflicts_abort_cleanly(repo: Path) -> None:
+def test_merge_rebase_conflicts_wait_for_manual_recovery(repo: Path) -> None:
     _diverge(repo)
 
     async def scenario() -> None:
@@ -317,7 +306,9 @@ def test_merge_rebase_conflicts_abort_cleanly(repo: Path) -> None:
         for op in (git.merge, git.rebase):
             ok, out = await op("other")
             assert not ok
-            assert "aborted" in out
+            assert "Inspect git status" in out
+            assert op.__name__ in await git.get_in_progress_ops()
+            assert (await git.run_git(op.__name__, "--abort"))[0]
             assert await git.get_status_files() == []
         assert await git.get_current_branch() == "main"
 
@@ -524,19 +515,23 @@ def test_a03_existing_conflict_preserved_and_invalid_target_not_aborted(
         assert not ok_bad
         assert "working tree restored" not in msg_bad
 
-        # Test failed rollback reporting when abort fails
+        # Another process starts a merge after our preflight, before our command.
+        other = AsyncGitHelper(str(repo))
         orig_run = git.run_git
 
-        async def fake_run_git(*args: str) -> tuple[bool, str]:
-            if args == ("merge", "--abort"):
-                return False, "abort denied"
+        async def interleave(*args: str) -> tuple[bool, str]:
+            if args == ("merge", "--no-edit", "other"):
+                assert not (await other.run_git(*args))[0]
+                assert merge_head.exists()
+                (repo / "a.txt").write_bytes(resolved_bytes)
             return await orig_run(*args)
 
-        monkeypatch.setattr(git, "run_git", fake_run_git)
+        monkeypatch.setattr(git, "run_git", interleave)
         ok_fail, msg_fail = await git.merge("other")
         assert not ok_fail
-        assert "rollback failed" in msg_fail
+        assert "Inspect git status" in msg_fail
         assert merge_head.exists()
+        assert (repo / "a.txt").read_bytes() == resolved_bytes
 
     asyncio.run(scenario())
 
@@ -657,3 +652,44 @@ def test_a09_serialized_writes_and_a11_bounded_search_and_diff(
         assert not trunc
 
     asyncio.run(scenario())
+
+
+def test_large_staged_diff_and_long_search_lines(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from conftest import run_git
+
+    (repo / "long.txt").write_text(
+        "needle" + "x" * 90_000 + "\n" + "more data\n" * 200_000, encoding="utf-8"
+    )
+    run_git(repo, "add", "long.txt")
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        async with asyncio.timeout(15):
+            ok, text, cut = await git.get_staged_diff(max_bytes=16384)
+            assert ok and cut and len(text) == 16384
+            result = await git.search_repo_result("needle")
+            assert result.hits[0][:2] == ("long.txt", 1)
+            assert len(result.hits[0][2]) <= 303
+            many = await git.search_repo_result("more data", max_results=2)
+            assert many.truncated and len(many.hits) == 2
+
+    asyncio.run(scenario())
+
+
+def test_fixture_copies_are_independent(repo, repo_template):
+    from conftest import run_git
+
+    run_git(repo, "switch", "-c", "isolated")
+    run_git(repo, "add", "new.txt")
+    run_git(repo, "config", "example.value", "isolated")
+    (repo / ".git" / "local_issues.json").write_text("[]", encoding="utf-8")
+    (repo / "a.txt").write_text("changed", encoding="utf-8")
+    assert not (repo_template / ".git" / "refs" / "heads" / "isolated").exists()
+    assert not (repo_template / ".git" / "local_issues.json").exists()
+    for name in (".git/index", ".git/config", "a.txt"):
+        assert (repo / name).read_bytes() != (repo_template / name).read_bytes()

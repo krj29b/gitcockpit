@@ -1,9 +1,12 @@
 import asyncio
+import inspect
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 from textual.widgets import Button, Checkbox, DataTable, Input, Static, TabbedContent, TextArea
 
+from conftest import wait_until
 from gitcockpit.app import GitRepoBrowserApp
 from gitcockpit.modals import (
     CommitModal,
@@ -19,19 +22,58 @@ from gitcockpit.modals import (
 )
 
 
-@pytest.fixture(autouse=True)
-def git_identity(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
-        monkeypatch.setenv(var, "Test")
-    for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
-        monkeypatch.setenv(var, "test@example.com")
+@asynccontextmanager
+async def _run_app(app):
+    app.animation_level = "none"
+    async with asyncio.timeout(30), app.run_test(size=(120, 50)) as pilot:
+        await _settle(pilot)
+        try:
+            yield pilot
+        finally:
+            # Refresh can enqueue a preview after the data assertions pass.
+            await pilot.pause()
+            await wait_until(
+                "preview teardown",
+                lambda: not any(w.group == "detail" and not w.is_finished for w in app.workers),
+            )
+
+
+async def _settle(pilot, name="") -> None:
+    """Flush the action, then follow finite mutations through their refresh."""
+    groups = {
+        "refresh",
+        "git_ops",
+        "issue_ops",
+        "task_cancel",
+        "task_run",
+        "search",
+        "commits_page",
+    }
+    await pilot.pause()
+
+    def pending():
+        return [
+            w.name
+            for w in pilot.app.workers
+            if not w.is_finished and (w.group in groups or (name and w.name == name))
+        ]
+
+    await wait_until("pending actions", lambda: not pending(), state=pending)
+    await pilot.pause()
+
+
+async def _click_confirm(pilot) -> None:
+    # A pushed screen can be current before its button is mounted and laid out.
+    await wait_until("confirmation button", lambda: bool(pilot.app.screen.query("#confirm")))
+    await pilot.pause()
+    assert isinstance(pilot.app.screen, ConfirmModal)
+    assert await pilot.click("#confirm")
 
 
 def test_app_loads_repository_data(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app):
             assert app.query_one("#commits-table", DataTable).row_count == 2
             assert app.query_one("#status-table", DataTable).row_count == 2
             assert app.query_one("#branches-table", DataTable).row_count == 1
@@ -40,11 +82,10 @@ def test_app_loads_repository_data(repo: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_app_outside_repo_shows_message(tmp_path: Path) -> None:
+def test_app_outside_repo_shows_message(non_repo: Path) -> None:
     async def scenario() -> None:
-        app = GitRepoBrowserApp(str(tmp_path))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        app = GitRepoBrowserApp(str(non_repo))
+        async with _run_app(app):
             assert app.query_one("#commits-table", DataTable).row_count == 0
 
     asyncio.run(scenario())
@@ -53,14 +94,11 @@ def test_app_outside_repo_shows_message(tmp_path: Path) -> None:
 def test_search_filters_commits_and_clears(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("/")
             await pilot.press(*"second")
-            await pilot.pause(0.3)
             assert app.query_one("#commits-table", DataTable).row_count == 1
             await pilot.press("escape")
-            await pilot.pause(0.3)
             assert app.query_one("#commits-table", DataTable).row_count == 2
 
     asyncio.run(scenario())
@@ -69,18 +107,16 @@ def test_search_filters_commits_and_clears(repo: Path) -> None:
 def test_stage_toggle_from_status_tab(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             app.query_one("#tabs", TabbedContent).active = "tab-status"
-            await pilot.pause(0.5)
+            await pilot.pause()
             table = app.query_one("#status-table", DataTable)
             table.focus()
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("down")
-            await pilot.pause(0.3)
             assert app.selected_status_path is not None
             await pilot.press("space")
-            await pilot.pause(1)
+            await _settle(pilot)
             assert any(code[0] not in (" ", "?") for code in app.status_map.values())
 
     asyncio.run(scenario())
@@ -89,18 +125,18 @@ def test_stage_toggle_from_status_tab(repo: Path) -> None:
 def test_new_branch_modal_creates_branch(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("b")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, NewBranchModal)
             app.screen.query_one("#branch-name", Input).value = "bad name"
             await pilot.click("#create-branch")
-            await pilot.pause(0.3)
+            button = app.screen.query_one("#create-branch", Button)
+            await wait_until("button ready", lambda: not button.has_class("-active"))
             assert isinstance(app.screen, NewBranchModal)  # rejected, still open
             app.screen.query_one("#branch-name", Input).value = "feature/y"
             await pilot.press("enter")
-            await pilot.pause(1.5)
+            await _settle(pilot)
+            await wait_until("branch created", lambda: app.current_branch == "feature/y")
             assert app.current_branch == "feature/y"
 
     asyncio.run(scenario())
@@ -109,14 +145,12 @@ def test_new_branch_modal_creates_branch(repo: Path) -> None:
 def test_modal_cancel_paths(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             for key, modal in (("b", NewBranchModal), ("C", CommitModal), ("n", NewIssueModal)):
                 await pilot.press(key)
-                await pilot.pause(0.3)
                 assert isinstance(app.screen, modal)
                 await pilot.click("#cancel")
-                await pilot.pause(0.3)
+                await pilot.pause()
                 assert not isinstance(app.screen, modal)
 
     asyncio.run(scenario())
@@ -125,17 +159,19 @@ def test_modal_cancel_paths(repo: Path) -> None:
 def test_commit_modal_requires_message_then_commits(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await app.git.toggle_stage(" M", "a.txt")
             await pilot.press("C")
-            await pilot.pause(0.3)
             await pilot.click("#submit-commit")
-            await pilot.pause(0.3)
+            button = app.screen.query_one("#submit-commit", Button)
+            await wait_until("button ready", lambda: not button.has_class("-active"))
             assert isinstance(app.screen, CommitModal)  # empty message rejected
             app.screen.query_one("#commit-msg", TextArea).text = "from tui"
             await pilot.click("#submit-commit")
-            await pilot.pause(1.5)
+            await _settle(pilot)
+            await wait_until(
+                "commit created", lambda: app.commits_cache[0]["subject"] == "from tui"
+            )
             assert app.commits_cache[0]["subject"] == "from tui"
 
     asyncio.run(scenario())
@@ -144,26 +180,25 @@ def test_commit_modal_requires_message_then_commits(repo: Path) -> None:
 def test_local_issue_lifecycle(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("n")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, NewIssueModal)
             await pilot.click("#create")
-            await pilot.pause(0.3)
+            button = app.screen.query_one("#create", Button)
+            await wait_until("button ready", lambda: not button.has_class("-active"))
             assert isinstance(app.screen, NewIssueModal)  # title required
             app.screen.query_one("#issue-title", Input).value = "Bug"
             await pilot.click("#create")
-            await pilot.pause(0.5)
+            await _settle(pilot)
             assert app.query_one("#issues-table", DataTable).row_count == 1
 
             app.query_one("#tabs", TabbedContent).active = "tab-issues"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#issues-table", DataTable).focus()
-            await pilot.pause(0.3)
+            await pilot.pause()
             assert app.selected_issue_id == 1
             await pilot.press("c")
-            await pilot.pause(0.3)
+            await _settle(pilot)
             assert app.issue_store.load()[0]["status"] == "closed"
 
     asyncio.run(scenario())
@@ -172,14 +207,12 @@ def test_local_issue_lifecycle(repo: Path) -> None:
 def test_issue_actions_blocked_when_disabled(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo), enable_issues=False)
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("n")
-            await pilot.pause(0.3)
             assert not isinstance(app.screen, NewIssueModal)
             await pilot.press("c")  # no selected issue: warning only
             await pilot.press("i")
-            await pilot.pause(0.5)
+            await _settle(pilot)
             assert app.issues_enabled
 
     asyncio.run(scenario())
@@ -188,28 +221,24 @@ def test_issue_actions_blocked_when_disabled(repo: Path) -> None:
 def test_delete_branch_guards_and_flow(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await app.git.run_git("branch", "old")
             app.refresh_all_data()
-            await pilot.pause(1)
+            await _settle(pilot)
             app.query_one("#tabs", TabbedContent).active = "tab-branches"
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("d")  # nothing selected
             table = app.query_one("#branches-table", DataTable)
             table.focus()
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("d")  # current branch (main) is selected first
-            await pilot.pause(0.3)
             assert not isinstance(app.screen, ConfirmDeleteBranchModal)
             await pilot.press("down")
-            await pilot.pause(0.3)
             assert app.selected_branch == "old"
             await pilot.press("d")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, ConfirmDeleteBranchModal)
             await pilot.click("#delete-soft")
-            await pilot.pause(1.5)
+            await _settle(pilot)
             assert {b["name"] for b in app.branches_cache} == {"main"}
 
     asyncio.run(scenario())
@@ -218,14 +247,21 @@ def test_delete_branch_guards_and_flow(repo: Path) -> None:
 def test_buttons_and_refresh_do_not_crash(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("r")
             app.query_one("#tabs", TabbedContent).active = "tab-branches"
-            await pilot.pause(0.3)
-            for button_id in ("btn-switch-branch", "btn-pull", "btn-push"):
+            await _settle(pilot)
+            app.query_one("#btn-switch-branch", Button).press()
+            await _settle(pilot)
+            for button_id in ("btn-pull", "btn-push"):
+                generation = app._checks_generation
                 app.query_one(f"#{button_id}", Button).press()
-                await pilot.pause(0.8)
+                await wait_until(
+                    button_id, lambda before=generation: app._checks_generation > before
+                )
+                await _settle(pilot)
+        # A worker queued immediately before shutdown must not access removed widgets.
+        await inspect.unwrap(GitRepoBrowserApp.refresh_all_data)(app)
 
     asyncio.run(scenario())
 
@@ -233,23 +269,22 @@ def test_buttons_and_refresh_do_not_crash(repo: Path) -> None:
 def test_stage_all_unstage_all_and_fetch_keys(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("a")  # ignored outside Status tab
-            await pilot.pause(0.5)
             assert app.status_map == {"a.txt": " M", "new.txt": "??"}
             app.query_one("#tabs", TabbedContent).active = "tab-status"
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("a")
-            await pilot.pause(1.5)
+            await _settle(pilot)
+            await wait_until("staged all", lambda: app.status_map.get("new.txt") == "A ")
             assert app.status_map == {"a.txt": "M ", "new.txt": "A "}
             await pilot.press("u")
-            await pilot.pause(1.5)
+            await _settle(pilot)
             assert app.status_map == {"a.txt": " M", "new.txt": "??"}
             app.query_one("#tabs", TabbedContent).active = "tab-branches"
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("f")  # no remote: fails with a notification, no crash
-            await pilot.pause(1)
+            await _settle(pilot)
 
     asyncio.run(scenario())
 
@@ -257,26 +292,23 @@ def test_stage_all_unstage_all_and_fetch_keys(repo: Path) -> None:
 def test_discard_requires_confirmation(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             app.query_one("#tabs", TabbedContent).active = "tab-status"
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("x")  # nothing highlighted yet
             assert not isinstance(app.screen, ConfirmModal)
             app.query_one("#status-table", DataTable).focus()
             await pilot.press("down", "up")
-            await pilot.pause(0.5)
             assert app.selected_status_path == "a.txt"
             await pilot.press("x")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, ConfirmModal)
             await pilot.click("#cancel")
-            await pilot.pause(0.5)
+            await pilot.pause()
             assert app.status_map["a.txt"] == " M"
             await pilot.press("x")
-            await pilot.pause(0.3)
-            await pilot.click("#confirm")
-            await pilot.pause(1.5)
+            await _click_confirm(pilot)
+            await _settle(pilot)
+            await wait_until("discarded file", lambda: "a.txt" not in app.status_map)
             assert "a.txt" not in app.status_map
 
     asyncio.run(scenario())
@@ -285,16 +317,14 @@ def test_discard_requires_confirmation(repo: Path) -> None:
 def test_amend_prefills_message(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("C")
-            await pilot.pause(0.3)
             app.screen.query_one("#commit-msg", TextArea).text = "draft"
             app.screen.query_one("#commit-amend", Checkbox).value = True
-            await pilot.pause(0.3)
+            await pilot.pause()
             assert app.screen.query_one("#commit-msg", TextArea).text.strip() == "second"
             await pilot.click("#submit-commit")
-            await pilot.pause(1.5)
+            await _settle(pilot)
             assert [c["subject"] for c in app.commits_cache] == ["second", "first"]
 
     asyncio.run(scenario())
@@ -303,32 +333,31 @@ def test_amend_prefills_message(repo: Path) -> None:
 def test_stash_tab_flow(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             app.query_one("#btn-stash-pop", Button).press()  # nothing selected: warning
             await pilot.press("s")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, NewStashModal)
             app.screen.query_one("#stash-msg", Input).value = "tui stash"
             await pilot.press("enter")
-            await pilot.pause(1.5)
+            await _settle(pilot)
+            await wait_until("stash created", lambda: len(app.stashes_cache) == 1)
             assert len(app.stashes_cache) == 1
             assert "tui stash" in app.stashes_cache[0]["message"]
 
             app.query_one("#tabs", TabbedContent).active = "tab-stashes"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#stashes-table", DataTable).focus()
-            await pilot.pause(0.5)
+            await pilot.pause()
             assert app.selected_stash == "stash@{0}"
 
             app.query_one("#btn-stash-apply", Button).press()
-            await pilot.pause(1.5)
+            await _settle(pilot)
+            await wait_until("stash applied", lambda: "a.txt" in app.status_map)
             assert "a.txt" in app.status_map
             app.query_one("#btn-stash-drop", Button).press()
-            await pilot.pause(0.3)
-            assert isinstance(app.screen, ConfirmModal)
-            await pilot.click("#confirm")
-            await pilot.pause(1.5)
+            await _click_confirm(pilot)
+            await _settle(pilot)
+            await wait_until("stash dropped", lambda: not app.stashes_cache)
             assert app.stashes_cache == []
 
     asyncio.run(scenario())
@@ -341,11 +370,11 @@ def test_files_tree_hides_noise_and_cycles_modes(repo: Path) -> None:
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             app.query_one("#tabs", TabbedContent).active = "tab-files"
-            await pilot.pause(0.5)
+            await pilot.pause()
             tree = app.query_one("#files-tree", DirectoryTree)
+            await wait_until("file tree", lambda: bool(tree.root.children))
             names = {n.data.path.name for n in tree.root.children if n.data}
             assert "a.txt" in names
             assert ".git" not in names
@@ -355,10 +384,10 @@ def test_files_tree_hides_noise_and_cycles_modes(repo: Path) -> None:
             assert app.file_mode == "blame"
             app.selected_file = repo / "a.txt"
             await pilot.press("m")
-            await pilot.pause(1)
+            await _settle(pilot)
             assert app.file_mode == "history"
             await pilot.press("m")
-            await pilot.pause(0.5)
+            await _settle(pilot)
             assert app.file_mode == "content"
 
     asyncio.run(scenario())
@@ -367,27 +396,22 @@ def test_files_tree_hides_noise_and_cycles_modes(repo: Path) -> None:
 def test_cherry_pick_and_revert_keys(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("y")  # nothing highlighted yet or modal; must not crash
-            await pilot.pause(0.3)
             while isinstance(app.screen, ConfirmModal):
                 await pilot.click("#cancel")
-                await pilot.pause(0.3)
+                await pilot.pause()
             app.query_one("#commits-table", DataTable).focus()
             await pilot.press("down", "up")
-            await pilot.pause(0.5)
             assert app.selected_commit
             await pilot.press("v")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, ConfirmModal)
             await pilot.click("#cancel")
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("y")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, ConfirmModal)
-            await pilot.click("#confirm")  # cherry-picking HEAD onto itself fails cleanly
-            await pilot.pause(1.5)
+            await _click_confirm(pilot)  # cherry-picking HEAD onto itself fails cleanly
+            await _settle(pilot)
             assert not isinstance(app.screen, ConfirmModal)
 
     asyncio.run(scenario())
@@ -396,14 +420,15 @@ def test_cherry_pick_and_revert_keys(repo: Path) -> None:
 def test_load_more_commits(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo), commit_limit=1)
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
+            await wait_until("first commit", lambda: len(app.commits_cache) == 1)
             assert len(app.commits_cache) == 1
             await pilot.press("L")
-            await pilot.pause(1)
+            await _settle(pilot)
             assert len(app.commits_cache) == 2
             await pilot.press("L")  # nothing left: notification only
-            await pilot.pause(0.5)
+            await _settle(pilot)
+            assert any(n.message == "No more commits." for n in app._notifications)
             assert len(app.commits_cache) == 2
             app.search_query = "first"
             app._render_commits()
@@ -415,33 +440,32 @@ def test_load_more_commits(repo: Path) -> None:
 def test_tag_create_and_delete_flow(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("t")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, NewTagModal)
             await pilot.click("#create-tag")  # name required
-            await pilot.pause(0.3)
+            button = app.screen.query_one("#create-tag", Button)
+            await wait_until("button ready", lambda: not button.has_class("-active"))
             assert isinstance(app.screen, NewTagModal)
             app.screen.query_one("#tag-name", Input).value = "v1"
             await pilot.click("#create-tag")
-            await pilot.pause(1.5)
+            await _settle(pilot)
+            await wait_until("tag created", lambda: bool(app.tags_cache))
             assert [t["name"] for t in app.tags_cache] == ["v1"]
 
             app.query_one("#tabs", TabbedContent).active = "tab-tags"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#btn-delete-tag", Button).press()  # nothing selected yet
             app.query_one("#tags-table", DataTable).focus()
             await pilot.press("down", "up")
-            await pilot.pause(0.5)
             assert app.selected_tag == "v1"
             app.query_one("#btn-push-tag", Button).press()  # no remote: notification only
-            await pilot.pause(1)
+            await _settle(pilot)
             await pilot.press("d")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, ConfirmModal)
-            await pilot.click("#confirm")
-            await pilot.pause(1.5)
+            await _click_confirm(pilot)
+            await _settle(pilot)
+            await wait_until("tag deleted", lambda: not app.tags_cache)
             assert app.tags_cache == []
 
     asyncio.run(scenario())
@@ -450,44 +474,36 @@ def test_tag_create_and_delete_flow(repo: Path) -> None:
 def test_reset_modal_and_merge_guard(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("M")  # wrong tab: ignored
             await pilot.press("R")
-            await pilot.pause(0.3)
             if not isinstance(app.screen, ResetModal):
                 app.query_one("#commits-table", DataTable).focus()
                 await pilot.press("down", "up")
-                await pilot.pause(0.5)
                 await pilot.press("R")
-                await pilot.pause(0.3)
             assert isinstance(app.screen, ResetModal)
             await pilot.click("#cancel")
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("R")
-            await pilot.pause(0.3)
             await pilot.click("#reset-mixed")
-            await pilot.pause(1.5)
+            await _settle(pilot)
             assert not isinstance(app.screen, ResetModal)
 
             await app.git.run_git("branch", "old")
             app.refresh_all_data()
-            await pilot.pause(1)
+            await _settle(pilot)
             app.query_one("#tabs", TabbedContent).active = "tab-branches"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#branches-table", DataTable).focus()
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("M")  # current branch selected: guarded
-            await pilot.pause(0.3)
             assert not isinstance(app.screen, ConfirmModal)
             await pilot.press("down")
-            await pilot.pause(0.3)
             assert app.selected_branch == "old"
             await pilot.press("B")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, ConfirmModal)
-            await pilot.click("#confirm")
-            await pilot.pause(1.5)
+            await _click_confirm(pilot)
+            await _settle(pilot)
             assert not isinstance(app.screen, ConfirmModal)
 
     asyncio.run(scenario())
@@ -497,36 +513,31 @@ def test_edit_and_delete_local_issue(repo: Path) -> None:
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
         app.issue_store.add_issue("Old title", "Old body", "bug")
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             app.query_one("#tabs", TabbedContent).active = "tab-issues"
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("e")  # nothing selected yet: warning only
             app.query_one("#issues-table", DataTable).focus()
             await pilot.press("down", "up")
-            await pilot.pause(0.3)
             assert app.selected_issue_id == 1
 
             await pilot.press("e")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, NewIssueModal)
             assert app.screen.query_one("#issue-title", Input).value == "Old title"
             app.screen.query_one("#issue-title", Input).value = "New title"
             await pilot.click("#create")
-            await pilot.pause(0.5)
+            await _settle(pilot)
             assert app.issue_store.load()[0]["title"] == "New title"
 
             await pilot.press("x")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, ConfirmModal)
             await pilot.click("#cancel")
-            await pilot.pause(0.3)
+            await pilot.pause()
             assert len(app.issue_store.load()) == 1
 
             await pilot.press("x")
-            await pilot.pause(0.3)
-            await pilot.click("#confirm")
-            await pilot.pause(0.5)
+            await _click_confirm(pilot)
+            await _settle(pilot)
             assert app.issue_store.load() == []
 
     asyncio.run(scenario())
@@ -562,17 +573,15 @@ def test_open_gh_issue_in_browser(repo: Path, monkeypatch: pytest.MonkeyPatch) -
                 "source": "github",
             }
         ]
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("o")  # ignored outside tab-issues
             app.query_one("#tabs", TabbedContent).active = "tab-issues"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#issues-table", DataTable).focus()
             await pilot.press("down", "up")
-            await pilot.pause(0.3)
             assert app.selected_gh_issue_id == 42
             await pilot.press("o")
-            await pilot.pause(0.5)
+            await _settle(pilot, "_open_gh_issue_worker")
             assert calls == [("gh", "issue", "view", "42", "--web")]
 
     asyncio.run(scenario())
@@ -603,19 +612,19 @@ def test_repo_search_tab_and_editor_open(repo: Path, monkeypatch: pytest.MonkeyP
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
         monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             app.query_one("#tabs", TabbedContent).active = "tab-search"
-            await pilot.pause(0.3)
+            await pilot.pause()
             inp = app.query_one("#repo-search-input", Input)
             inp.value = "two"
             inp.focus()
             await pilot.press("enter")
-            await pilot.pause(1)
+            await _settle(pilot)
+            await wait_until("search results", lambda: bool(app.search_hits))
             assert app.search_hits
             assert app.selected_search_hit is not None
             await pilot.press("e")
-            await pilot.pause(0.5)
+            await _settle(pilot)
             assert ran and ran[0][0] == "nano"
             assert any(arg.startswith("+") for arg in ran[0])
 
@@ -631,19 +640,19 @@ def test_todo_scanner_promotes_to_issue(repo: Path) -> None:
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             app.query_one("#tabs", TabbedContent).active = "tab-issues"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#btn-scan-todos", Button).press()
-            await pilot.pause(1)
+            await wait_until("TODO scanner", lambda: isinstance(app.screen, TodoScannerModal))
+            await pilot.pause()
             assert isinstance(app.screen, TodoScannerModal)
             await pilot.click("#promote")
-            await pilot.pause(0.3)
+            await pilot.pause()
             assert isinstance(app.screen, NewIssueModal)
             assert "TODO" in app.screen.query_one("#issue-title", Input).value
             await pilot.click("#create")
-            await pilot.pause(0.5)
+            await _settle(pilot)
             assert len(app.issue_store.load()) == 1
 
     asyncio.run(scenario())
@@ -663,8 +672,7 @@ def test_tasks_tab_and_precommit_checks(repo: Path, monkeypatch: pytest.MonkeyPa
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(2.5)
+        async with _run_app(app) as pilot:
             assert app.tasks_cache
             app.tasks_cache = [
                 {
@@ -675,28 +683,32 @@ def test_tasks_tab_and_precommit_checks(repo: Path, monkeypatch: pytest.MonkeyPa
             ]
             app._render_tasks()
             app.query_one("#tabs", TabbedContent).active = "tab-tasks"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#tasks-table", DataTable).focus()
             await pilot.press("down", "up")
-            await pilot.pause(0.3)
             app.query_one("#btn-run-task", Button).press()
-            await pilot.pause(0.3)
+            await wait_until("trust dialog", lambda: isinstance(app.screen, ConfirmModal))
             assert isinstance(app.screen, ConfirmModal)
             assert str(resolved_repo) in app.screen.detail
-            await pilot.click("#confirm")
-            await pilot.pause(1)
+            await _click_confirm(pilot)
+            await _settle(pilot)
 
             app.query_one("#tabs", TabbedContent).active = "tab-status"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#btn-run-checks", Button).press()
-            await pilot.pause(1)
+            await _settle(pilot)
+            await wait_until(
+                "checks finished",
+                lambda: "PASS" in str(app.query_one("#checks-badge", Static).render()),
+            )
             badge = app.query_one("#checks-badge", Static).render()
             assert "PASS" in str(badge)
 
-            # Mutating the working tree invalidates the stale PASS badge
-            (repo / "dirty_after_checks.txt").write_text("dirty\n", encoding="utf-8")
+            # Editing an already modified file preserves its porcelain status.
+            assert app.status_map["a.txt"] == " M"
+            (repo / "a.txt").write_text("different edit\n", encoding="utf-8")
             app.refresh_all_data()
-            await pilot.pause(1)
+            await _settle(pilot)
             assert str(app.query_one("#checks-badge", Static).render()).strip() == ""
 
     asyncio.run(scenario())
@@ -712,20 +724,18 @@ def test_commit_modal_draft_with_ai(repo: Path, monkeypatch: pytest.MonkeyPatch)
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await app.git.toggle_stage(" M", "a.txt")
             await pilot.press("C")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, CommitModal)
             disclosure = app.screen.query_one("#ai-disclosure", Static).render()
             assert "AI draft sends staged diff" in str(disclosure)
             assert not app.screen.query_one("#draft-ai", Button).disabled
             await pilot.click("#draft-ai")
-            await pilot.pause(1)
+            await _settle(pilot, "handle_draft_ai")
             assert app.screen.query_one("#commit-msg", TextArea).text.strip() == "feat: ai"
             await pilot.click("#cancel")
-            await pilot.pause(0.3)
+            await pilot.pause()
 
     asyncio.run(scenario())
 
@@ -751,14 +761,13 @@ def test_a02_app_launched_from_subdirectory_stages_exact_file(repo: Path) -> Non
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(sub))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             assert Path(app.git.repo_path) == resolved_repo
             app.query_one("#tabs", TabbedContent).active = "tab-status"
-            await pilot.pause(0.3)
+            await pilot.pause()
             tbl = app.query_one("#status-table", DataTable)
             tbl.focus()
-            await pilot.pause(0.2)
+            await pilot.pause()
             # Find row for root file.txt and move cursor to it
             target_idx = next(
                 idx
@@ -766,9 +775,9 @@ def test_a02_app_launched_from_subdirectory_stages_exact_file(repo: Path) -> Non
                 if app.status_entries[str(r.key.value)].path == "file.txt"
             )
             tbl.move_cursor(row=target_idx)
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("space")
-            await pilot.pause(1)
+            await _settle(pilot)
             assert app.status_map["file.txt"] == "M "
             assert app.status_map["sub/file.txt"] == " M"
 
@@ -786,8 +795,7 @@ def test_a05_bare_repo_and_failed_status_show_error_not_clean(
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(bare))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app):
             assert not app.repo_available
             assert app.status_error is not None
             tbl = app.query_one("#status-table", DataTable)
@@ -805,8 +813,7 @@ def test_a05_bare_repo_and_failed_status_show_error_not_clean(
             return StatusResult(ok=False, entries=[], error="git index locked")
 
         monkeypatch.setattr(app2.git, "get_status_result", fail_status)
-        async with app2.run_test(size=(120, 50)) as pilot2:
-            await pilot2.pause(1)
+        async with _run_app(app2):
             assert app2.status_error == "git index locked"
             row2 = app2.query_one("#status-table", DataTable).get_row_at(0)
             assert row2[0] == "ERR"
@@ -820,47 +827,38 @@ def test_a06_filtered_zero_rows_blocks_commit_and_issue_actions(repo: Path) -> N
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
         app.issue_store.add_issue("Tracked bug", "details", "bug")
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             app.query_one("#commits-table", DataTable).focus()
             await pilot.press("down")
-            await pilot.pause(0.3)
             assert app.selected_commit is not None
 
             # Filter commits to zero rows
             await pilot.press("/")
-            await pilot.press(*"nomatchxyz")
+            await pilot.press("z", "z", "z")
             await pilot.press("enter")
-            await pilot.pause(0.3)
             assert app.query_one("#commits-table", DataTable).row_count == 0
             assert app.selected_commit is None
 
             for key in ("R", "v", "y"):
                 await pilot.press(key)
-                await pilot.pause(0.2)
                 assert not isinstance(app.screen, (ResetModal, ConfirmModal))
 
             # Same invariant for issues filtered to zero rows
             await pilot.press("escape")
-            await pilot.pause(0.2)
             app.query_one("#tabs", TabbedContent).active = "tab-issues"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#issues-table", DataTable).focus()
             await pilot.press("down", "up")
-            await pilot.pause(0.2)
             assert app.selected_issue_id == 1
 
             await pilot.press("/")
-            await pilot.press(*"nomatchxyz")
+            await pilot.press("z", "z", "z")
             await pilot.press("enter")
-            await pilot.pause(0.3)
             assert app.query_one("#issues-table", DataTable).row_count == 0
             assert app.selected_issue_id is None
             await pilot.press("e")
-            await pilot.pause(0.2)
             assert not isinstance(app.screen, NewIssueModal)
             await pilot.press("x")
-            await pilot.pause(0.2)
             assert not isinstance(app.screen, ConfirmModal)
 
     asyncio.run(scenario())
@@ -880,13 +878,12 @@ def test_a07_push_modal_two_remotes_cancel_and_confirm(repo: Path, tmp_path: Pat
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("P")
-            await pilot.pause(0.5)
+            await _settle(pilot)
             assert isinstance(app.screen, PushUpstreamModal)
             await pilot.click("#cancel")
-            await pilot.pause(0.5)
+            await pilot.pause()
 
             # Neither remote nor upstream changed after cancel
             _, refs_origin = await app.git.run_git("ls-remote", str(origin))
@@ -900,12 +897,12 @@ def test_a07_push_modal_two_remotes_cancel_and_confirm(repo: Path, tmp_path: Pat
 
             # Confirm push to backup remote
             await pilot.press("P")
-            await pilot.pause(0.5)
+            await _settle(pilot)
             assert isinstance(app.screen, PushUpstreamModal)
             tbl = app.screen.query_one("#remote-table", DataTable)
             tbl.move_cursor(row=1)  # backup (origin is ordered first)
             await pilot.click("#confirm-push")
-            await pilot.pause(1.5)
+            await _settle(pilot)
             _, refs_backup_after = await app.git.run_git("ls-remote", str(backup))
             assert "refs/heads/topic" in refs_backup_after
 
@@ -926,25 +923,35 @@ def test_a08_rebase_modal_shows_accurate_wording_and_replays_current(repo: Path)
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             main_tip_before = (await app.git.run_git("rev-parse", "main"))[1]
             app.query_one("#tabs", TabbedContent).active = "tab-branches"
-            await pilot.pause(0.3)
+            await pilot.pause()
             tbl = app.query_one("#branches-table", DataTable)
             tbl.focus()
             main_row = next(
                 idx for idx, r in enumerate(tbl.ordered_rows) if str(r.key.value) == "main"
             )
             tbl.move_cursor(row=main_row)
-            await pilot.pause(0.3)
+            await pilot.pause()
             await pilot.press("B")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, ConfirmModal)
             assert "Replay current branch 'feature' onto 'main'" in app.screen.detail
             assert "rewrites 'feature'" in app.screen.detail
-            await pilot.click("#confirm")
-            await pilot.pause(1.5)
+            # Advance the same branch while confirmation is open.
+            run_git(repo, "commit", "--allow-empty", "-m", "concurrent edit")
+            moved = await app.git.get_head_hash()
+            await _click_confirm(pilot)
+            await wait_until("stale rebase rejected", lambda: app.current_head_oid == moved)
+            assert await app.git.get_head_hash() == moved
+            assert not (repo / "m.txt").exists()
+            tbl.focus()
+            tbl.move_cursor(row=main_row)
+            await pilot.pause()
+            await pilot.press("B")
+            assert isinstance(app.screen, ConfirmModal)
+            await _click_confirm(pilot)
+            await _settle(pilot)
             main_tip_after = (await app.git.run_git("rev-parse", "main"))[1]
             assert main_tip_before == main_tip_after
             assert (repo / "m.txt").exists()
@@ -968,27 +975,20 @@ def test_a09_cancel_and_quit_terminate_long_running_child(
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
         app.trusted_exec_roots.add(str(resolved_repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             app.query_one("#tabs", TabbedContent).active = "tab-status"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#btn-run-checks", Button).press()
-            for _ in range(30):
-                if app.process_coordinator.is_running:
-                    break
-                await pilot.pause(0.05)
+            await wait_until("child started", lambda: app.process_coordinator.is_running)
             assert app.process_coordinator.is_running
             app.query_one("#btn-cancel-task", Button).press()
-            await pilot.pause(1)
+            await _settle(pilot)
             assert not app.process_coordinator.is_running
             assert str(app.query_one("#checks-badge", Static).render()).strip() == ""
 
             # Start again and quit directly: on_unmount must shut down child cleanly
             app.query_one("#btn-run-checks", Button).press()
-            for _ in range(30):
-                if app.process_coordinator.is_running:
-                    break
-                await pilot.pause(0.05)
+            await wait_until("child started", lambda: app.process_coordinator.is_running)
             assert app.process_coordinator.is_running
         assert not app.process_coordinator.is_running
 
@@ -1015,8 +1015,7 @@ def test_a10_malformed_manifest_and_trust_cancel_do_not_break_app(
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1.5)
+        async with _run_app(app) as pilot:
             # Refresh succeeded despite package.json containing []
             assert app.query_one("#commits-table", DataTable).row_count == 2
             assert any(t["name"] == "ok" for t in app.tasks_cache)
@@ -1024,15 +1023,14 @@ def test_a10_malformed_manifest_and_trust_cancel_do_not_break_app(
             app.tasks_cache = [{"source": "Makefile", "name": "ok", "cmd": [sys.executable, "-V"]}]
             app._render_tasks()
             app.query_one("#tabs", TabbedContent).active = "tab-tasks"
-            await pilot.pause(0.3)
+            await pilot.pause()
             app.query_one("#tasks-table", DataTable).focus()
             await pilot.press("down", "up")
-            await pilot.pause(0.2)
             app.query_one("#btn-run-task", Button).press()
-            await pilot.pause(0.3)
+            await pilot.pause()
             assert isinstance(app.screen, ConfirmModal)
             await pilot.click("#cancel")
-            await pilot.pause(0.3)
+            await pilot.pause()
             assert spawned == []
 
     asyncio.run(scenario())
@@ -1059,13 +1057,11 @@ def test_a11_failed_staged_diff_does_not_invoke_drafter(
             return False, "fatal: staged diff error", False
 
         monkeypatch.setattr(app.git, "get_staged_diff", fail_staged_diff)
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             await pilot.press("C")
-            await pilot.pause(0.3)
             assert isinstance(app.screen, CommitModal)
             await pilot.click("#draft-ai")
-            await pilot.pause(0.5)
+            await _settle(pilot, "handle_draft_ai")
             assert drafter_calls == []
             await pilot.click("#cancel")
 
@@ -1081,8 +1077,7 @@ def test_a12_filter_uses_cached_issues_and_delayed_save_keeps_ui_responsive(
         app = GitRepoBrowserApp(str(repo))
         app.issue_store.add_issue("Alpha", "body a")
         app.issue_store.add_issue("Beta", "body b")
-        async with app.run_test(size=(120, 50)) as pilot:
-            await pilot.pause(1)
+        async with _run_app(app) as pilot:
             load_calls = 0
             orig_load = app.issue_store.load
 
@@ -1095,10 +1090,8 @@ def test_a12_filter_uses_cached_issues_and_delayed_save_keeps_ui_responsive(
 
             await pilot.press("/")
             await pilot.press(*"Alpha")
-            await pilot.pause(0.3)
             assert load_calls == 0
             await pilot.press("escape")
-            await pilot.pause(0.2)
             assert load_calls == 0
 
             # Restore original load and simulate a slow disk save
@@ -1111,14 +1104,79 @@ def test_a12_filter_uses_cached_issues_and_delayed_save_keeps_ui_responsive(
 
             monkeypatch.setattr(app.issue_store, "add_issue", slow_add)
             await pilot.press("n")
-            await pilot.pause(0.2)
             app.screen.query_one("#issue-title", Input).value = "Slow save"
             await pilot.click("#create")
             # Immediately switch tabs while slow disk write runs in worker thread
             tabs = app.query_one("#tabs", TabbedContent)
             tabs.active = "tab-branches"
             assert tabs.active == "tab-branches"
-            await pilot.pause(0.7)
+            await _settle(pilot)
             assert any(i["title"] == "Slow save" for i in app.local_issues_cache)
+
+    asyncio.run(scenario())
+
+
+def test_legacy_migration_from_confirmation(repo: Path) -> None:
+    legacy = repo / "local_issues.json"
+    legacy.write_text('[{"id":1,"title":"private","status":"open"}]', encoding="utf-8")
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            await wait_until("migration dialog", lambda: isinstance(app.screen, ConfirmModal))
+            assert isinstance(app.screen, ConfirmModal)
+            await _click_confirm(pilot)
+            await wait_until(
+                "migration refresh",
+                lambda: bool(app.local_issues_cache) and legacy.name not in app.status_map,
+            )
+            assert not legacy.exists()
+            assert app.issue_store.load()[0]["title"] == "private"
+            assert app.query_one("#issues-table", DataTable).row_count == 1
+            assert (await app.git.stage_all())[0]
+            ok, names = await app.git.run_git("diff", "--cached", "--name-only")
+            assert ok and "local_issues.json" not in names
+
+    asyncio.run(scenario())
+
+
+def test_refresh_during_locked_issue_save(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app):
+            store = app.issue_store
+            save = store._save_unlocked
+            configure = store.configure
+            saving = threading.Event()
+            configuring = threading.Event()
+            release = threading.Event()
+
+            def locked_save(rows):
+                saving.set()
+                assert release.wait(timeout=5)
+                save(rows)
+
+            def observe_configure(**kwargs):
+                configuring.set()
+                configure(**kwargs)
+
+            monkeypatch.setattr(store, "_save_unlocked", locked_save)
+            monkeypatch.setattr(store, "configure", observe_configure)
+            task = asyncio.create_task(asyncio.to_thread(store.add_issue, "locked", ""))
+            try:
+                assert await asyncio.to_thread(saving.wait, 5)
+                worker = app.refresh_all_data()
+                assert await asyncio.to_thread(configuring.wait, 5)
+                await asyncio.sleep(0)
+                assert not task.done()
+            finally:
+                release.set()
+                await asyncio.wait_for(task, 10)
+            await asyncio.wait_for(worker.wait(), 10)
+            assert app.local_issues_cache[0]["title"] == "locked"
+        # Late preview completion must be harmless once the detail pane is gone.
+        app._show_detail("late result")
 
     asyncio.run(scenario())

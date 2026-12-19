@@ -13,10 +13,11 @@ from .runner import (
     MAX_PREVIEW_BYTES,
     MAX_SEARCH_BYTES,
     MAX_SEARCH_RESULTS,
+    iter_bounded_lines,
     read_file_preview,
     read_stream_bounded,
     spawn_kwargs_for_process_group,
-    terminate_process_tree,
+    stop_and_drain,
 )
 
 # Force untranslated git output so parsed text (e.g. "ahead 1", "no upstream branch") is stable.
@@ -151,13 +152,10 @@ class AsyncGitHelper:
                 read_stream_bounded(proc.stdout, max_bytes),
                 read_stream_bounded(proc.stderr, 64 * 1024),
             )
-            if out_res.truncated:
-                await terminate_process_tree(proc)
-                return True, out_res.data, err_res.data, True
             await proc.wait()
-            return proc.returncode == 0, out_res.data, err_res.data, False
+            return proc.returncode == 0, out_res.data, err_res.data, out_res.truncated
         except asyncio.CancelledError:
-            await terminate_process_tree(proc)
+            await stop_and_drain(proc)
             raise
 
     async def run_git(self, *args: str) -> tuple[bool, str]:
@@ -418,24 +416,14 @@ class AsyncGitHelper:
             ops.add("bisect")
         return ops
 
-    async def _abort_created_op(self, command: str, err_out: str) -> tuple[bool, str]:
-        created = await self.get_in_progress_ops()
-        if command not in created:
-            return False, err_out
-        abort_ok, abort_out = await self.run_git(command, "--abort")
-        still_active = await self.get_in_progress_ops()
-        if abort_ok and command not in still_active:
-            return False, f"{err_out}\n(operation aborted, working tree restored)"
-        detail = abort_out or "operation remains in progress"
-        return False, f"{err_out}\n(rollback failed: {detail}; resolve manually)"
-
-    async def _run_or_abort(
+    async def _run_guarded(
         self,
         command: str,
         *args: str,
         expected_head: str | None = None,
+        expected_oid: str | None = None,
     ) -> tuple[bool, str]:
-        """Run a multi-step command only when clean; abort only state created by this call."""
+        """Reject stale confirmations and leave conflict recovery to the user."""
         await self._ensure_context()
         async with self._write_lock:
             active = await self.get_in_progress_ops()
@@ -452,22 +440,36 @@ class AsyncGitHelper:
                         False,
                         f"HEAD changed from '{expected_head}' to '{actual_head}'; {command} cancelled.",
                     )
+            if expected_oid is not None and await self.get_head_hash() != expected_oid:
+                return False, f"HEAD moved since confirmation. Refresh and confirm {command} again."
             ok, out = await self.run_git(command, *args)
-            if ok:
-                return ok, out
-            return await self._abort_created_op(command, out)
+            # Even a new marker may belong to another process that won the race.
+            if not ok and command in await self.get_in_progress_ops():
+                return False, (
+                    f"{out}\n{command} in progress. Inspect git status before choosing "
+                    f"git {command} --continue or git {command} --abort."
+                )
+            return ok, out
 
     async def cherry_pick(self, commit_hash: str) -> tuple[bool, str]:
-        return await self._run_or_abort("cherry-pick", commit_hash)
+        return await self._run_guarded("cherry-pick", commit_hash)
 
     async def revert(self, commit_hash: str) -> tuple[bool, str]:
-        return await self._run_or_abort("revert", "--no-edit", commit_hash)
+        return await self._run_guarded("revert", "--no-edit", commit_hash)
 
-    async def merge(self, branch: str, *, expected_head: str | None = None) -> tuple[bool, str]:
-        return await self._run_or_abort("merge", "--no-edit", branch, expected_head=expected_head)
+    async def merge(
+        self, branch: str, *, expected_head: str | None = None, expected_oid: str | None = None
+    ) -> tuple[bool, str]:
+        return await self._run_guarded(
+            "merge", "--no-edit", branch, expected_head=expected_head, expected_oid=expected_oid
+        )
 
-    async def rebase(self, branch: str, *, expected_head: str | None = None) -> tuple[bool, str]:
-        return await self._run_or_abort("rebase", branch, expected_head=expected_head)
+    async def rebase(
+        self, branch: str, *, expected_head: str | None = None, expected_oid: str | None = None
+    ) -> tuple[bool, str]:
+        return await self._run_guarded(
+            "rebase", branch, expected_head=expected_head, expected_oid=expected_oid
+        )
 
     async def reset(self, mode: str, commit_hash: str) -> tuple[bool, str]:
         if mode not in ("soft", "mixed", "hard"):
@@ -543,31 +545,32 @@ class AsyncGitHelper:
             return SearchResult(hits=[], truncated=False, error=str(exc))
 
         hits: list[tuple[str, int, str]] = []
-        total_bytes = 0
-        truncated = False
+        errors = asyncio.create_task(read_stream_bounded(proc.stderr, 64 * 1024))
         try:
-            while proc.stdout is not None and (raw_line := await proc.stdout.readline()):
-                total_bytes += len(raw_line)
-                if total_bytes > max_bytes:
-                    truncated = True
+            async for line in iter_bounded_lines(proc.stdout, max_bytes):
+                if line is None:
                     break
                 parsed = self._parse_grep_line(
-                    raw_line.decode("utf-8", errors="replace").rstrip("\r\n"),
-                    has_col=has_col,
+                    line.decode("utf-8", errors="replace"), has_col=has_col
                 )
                 if parsed is not None:
                     hits.append(parsed)
                     if len(hits) >= max_results:
-                        truncated = True
                         break
-            if truncated:
-                await terminate_process_tree(proc)
             else:
-                await proc.wait()
-            return SearchResult(hits=hits, truncated=truncated)
-        except asyncio.CancelledError:
-            await terminate_process_tree(proc)
-            raise
+                stderr = await errors
+                if await proc.wait() not in (0, 1):
+                    return SearchResult(
+                        hits=[],
+                        error=stderr.data.decode("utf-8", errors="replace").strip()
+                        or "Search failed",
+                    )
+                return SearchResult(hits=hits)
+            return SearchResult(hits=hits, truncated=True)
+        finally:
+            errors.cancel()
+            await asyncio.gather(errors, return_exceptions=True)
+            await stop_and_drain(proc)
 
     async def search_repo_result(
         self,

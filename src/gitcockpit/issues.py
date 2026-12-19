@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 
 class IssueStoreError(RuntimeError):
@@ -183,15 +191,32 @@ class LocalIssueStore:
         with self._lock:
             return self._load_unlocked()
 
-    def save(self, issues: list[dict]) -> None:
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        # Lock a stable sidecar: replacing the JSON changes its file identity.
+        # Closing the descriptor releases the OS lock, even on process exit.
         with self._lock:
+            lock_path = self._require_store_path().with_suffix(".json.lock")
+            try:
+                with lock_path.open("a+b") as lock:
+                    if sys.platform == "win32":
+                        lock.seek(0)
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                    else:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                    yield
+            except OSError as exc:
+                raise IssueStoreError(f"Local issue transaction failed: {exc}") from exc
+
+    def save(self, issues: list[dict]) -> None:
+        with self._transaction():
             self._save_unlocked(issues)
 
     def add_issue(self, title: str, body: str, label: str = "task") -> dict:
         clean_title = title.strip()
         if not clean_title:
             raise ValueError("Issue title cannot be empty.")
-        with self._lock:
+        with self._transaction():
             issues = self._load_unlocked()
             next_id = max([i["id"] for i in issues], default=0) + 1
             issue = {
@@ -207,7 +232,7 @@ class LocalIssueStore:
             return issue
 
     def toggle_status(self, issue_id: int) -> bool:
-        with self._lock:
+        with self._transaction():
             issues = self._load_unlocked()
             for issue in issues:
                 if issue["id"] == issue_id:
@@ -220,7 +245,7 @@ class LocalIssueStore:
         clean_title = title.strip()
         if not clean_title:
             raise ValueError("Issue title cannot be empty.")
-        with self._lock:
+        with self._transaction():
             issues = self._load_unlocked()
             for issue in issues:
                 if issue["id"] == issue_id:
@@ -232,7 +257,7 @@ class LocalIssueStore:
             return False
 
     def delete_issue(self, issue_id: int) -> bool:
-        with self._lock:
+        with self._transaction():
             issues = self._load_unlocked()
             remaining = [i for i in issues if i["id"] != issue_id]
             if len(remaining) == len(issues):
@@ -260,7 +285,7 @@ class LocalIssueStore:
 
     def migrate_legacy_file(self, legacy_path: Path, *, remove_source: bool = True) -> int:
         """Import validated legacy issues into git metadata storage and remove the old file."""
-        with self._lock:
+        with self._transaction():
             self._require_store_path()
             legacy_issues = _read_validated_file(legacy_path)
             current_issues = self._load_unlocked()

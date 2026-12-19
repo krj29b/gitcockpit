@@ -54,6 +54,12 @@ Before finishing any change, `uv run python scripts/quality_gate.py` must exit `
 CI additionally runs `pip-audit` on locked runtime deps, `gitleaks`, a CLI smoke test, and `uv build` + `twine check --strict`.
 Keep `uv.lock` committed and current (`uv lock`); CI uses `--frozen`.
 
+### Test diagnostics
+
+- Use `uv run python -m pytest -vv --durations=10 -o faulthandler_timeout=30 <nodeid>` for focused diagnosis. Run the full gate before finishing.
+- Read `build/quality/<run>/progress.jsonl` for the last phase and `summary.txt` for timings. The gate dumps stacks at 30 seconds, terminates a stuck test at 45 seconds, limits each static command to 120 seconds and limits pytest to 15 minutes.
+- Use `_run_app` for headless scenarios and `wait_until` for the specific state change. Keep the directory loader out of completion checks. Each test gets an independent copy of the session Git fixture.
+
 ### Exception register
 Record every suppression (tool, rule, scope, rationale) here in the same commit that adds it.
 

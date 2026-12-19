@@ -17,6 +17,7 @@ jobs:
   quality-gate:
     name: Quality gate (${{ matrix.os }} / Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +47,16 @@ jobs:
       # Full gate: ruff format/lint, pyright, radon (A/B), unref, hygiene, pytest + coverage.
       - name: Quality gate
         run: uv run --frozen python scripts/quality_gate.py
+
+      - name: Save gate diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quality-${{ matrix.os }}-${{ matrix.python-version }}
+          retention-days: 7
+          path: |
+            build/quality/*/summary.txt
+            build/quality/*/progress.jsonl
 
       - name: CLI smoke check
         run: |

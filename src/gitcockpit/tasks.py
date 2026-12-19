@@ -16,7 +16,7 @@ from .runner import (
     check_runner_available,
     read_stream_bounded,
     spawn_kwargs_for_process_group,
-    terminate_process_tree,
+    stop_and_drain,
 )
 
 MAX_AI_DIFF_CHARS = 8000
@@ -200,17 +200,16 @@ async def draft_commit_message(diff: str, cmd: list[str], cwd: str) -> tuple[boo
             read_stream_bounded(proc.stdout, MAX_AI_RESPONSE_BYTES),
             read_stream_bounded(proc.stderr, 16 * 1024),
         )
-        if out_res.truncated:
-            await terminate_process_tree(proc)
-        else:
-            await proc.wait()
+        await proc.wait()
         if proc.returncode != 0:
             err_text = err_res.data.decode("utf-8", errors="replace").strip()
             return False, err_text or f"Exit {proc.returncode}"
+        if out_res.truncated:
+            return False, "AI response exceeded the output limit."
         return True, out_res.data.decode("utf-8", errors="replace").strip()
     except asyncio.CancelledError:
-        await terminate_process_tree(proc)
+        await stop_and_drain(proc)
         raise
     except Exception as exc:
-        await terminate_process_tree(proc)
+        await stop_and_drain(proc)
         return False, str(exc)

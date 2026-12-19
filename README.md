@@ -85,6 +85,10 @@ Uppercase shortcuts use **Shift**. In particular, **c** changes a local issue's 
 
 Pull runs `git pull` directly. Push runs `git push` directly; if a branch has no upstream yet, GitCockpit prompts you to choose a remote and confirm setting upstream tracking (`git push -u <remote> <branch>`) before retrying. The branch deletion dialog also offers force deletion, which can remove a branch with unmerged commits.
 
+Merge and rebase confirmations apply to the displayed branch and commit. If HEAD moves, refresh and confirm again. When a merge, rebase, cherry-pick or revert fails, GitCockpit leaves conflict resolution to you. Inspect `git status` before deciding whether to continue or abort in Git.
+
+Refreshing clears the checks badge because file contents can change while their Git status stays the same.
+
 ## Issue tracking
 
 ### Local tasks
@@ -124,6 +128,18 @@ uv run gitcockpit .
 uv run pytest --cov=gitcockpit
 uv run ruff check .
 uv run pyright
+```
+
+### Quality gate
+
+Run `uv run python scripts/quality_gate.py` for all static checks and the full test suite with branch coverage. Each static command has a two-minute limit. Pytest prints test names and the 15 slowest phases. If a test stalls, pytest dumps thread stacks after 30 seconds. An independent watchdog stops the test process tree at 45 seconds including setup and teardown. The pytest stage has a 15-minute limit.
+
+Each run has its own directory under `build/quality/`. Look in `summary.txt` for step and module timings and `progress.jsonl` for the last test and phase. A completed pytest run also writes `junit.xml` and `.coverage`. On failure, CI retains the timing summary and progress file for seven days.
+
+For a focused check, copy the test name from the log. This command runs only the pagination scenario.
+
+```sh
+uv run python -m pytest -vv --durations=10 -o faulthandler_timeout=30 tests/test_app.py::test_load_more_commits
 ```
 
 For bug reports, [open a GitHub issue](https://github.com/krj29b/gitcockpit/issues) with your OS, terminal, Python and Git versions, and the steps to reproduce the problem. Remove private repository details from logs and screenshots.
