@@ -56,7 +56,7 @@ jobs:
           retention-days: 7
           path: |
             build/quality/*/summary.txt
-            build/quality/*/progress.jsonl
+            build/quality/*/progress*.jsonl
 
       - name: CLI smoke check
         run: |

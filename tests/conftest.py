@@ -89,7 +89,10 @@ def _progress(item, phase):
 
     destination = os.getenv("GITCOCKPIT_TEST_PROGRESS")
     if destination:
-        with Path(destination).open("a", encoding="utf-8") as handle:
+        dest = Path(destination)
+        if worker := os.getenv("PYTEST_XDIST_WORKER"):
+            dest = dest.with_name(f"{dest.stem}.{worker}{dest.suffix}")
+        with dest.open("a", encoding="utf-8") as handle:
             print(json.dumps([time.monotonic(), item.nodeid, phase]), file=handle)
 
 
