@@ -140,6 +140,8 @@ PYTEST_CMD: tuple[str, ...] = (
     "-u",
     "-m",
     "pytest",
+    "-n",
+    "2",
     "-vv",
     "--durations=15",
     "-o",
@@ -308,28 +310,56 @@ def _run_static_gates() -> list[GateResult]:
 @dataclass
 class Progress:
     path: Path
-    offset: int = 0
-    started: float | None = None
+    offsets: dict[Path, int] = field(default_factory=dict)
+    active: dict[str, tuple[float, str]] = field(default_factory=dict)
     current: str = "collection"
     count: int = 0
     durations: dict[str, float] = field(default_factory=dict)
 
-    def update(self) -> None:
-        with self.path.open("rb") as handle:
-            handle.seek(self.offset)
+    @property
+    def started(self) -> float | None:
+        return min((stamp for stamp, _ in self.active.values()), default=None)
+
+    def stalled(self, now: float, limit: float) -> str | None:
+        for node, (stamp, phase) in self.active.items():
+            if now - stamp >= limit:
+                return f"{node} [{phase}]"
+        return None
+
+    def _sources(self) -> list[Path]:
+        pattern = f"{self.path.stem}.*{self.path.suffix}"
+        candidates = [self.path, *sorted(self.path.parent.glob(pattern))]
+        return [p for p in candidates if p.is_file() and p.suffix == self.path.suffix]
+
+    def _apply_event(self, stamp: float, node: str, phase: str) -> None:
+        self.current = f"{node} [{phase}]"
+        if phase == "start":
+            self.active[node] = (stamp, phase)
+            self.count += 1
+        elif phase == "done":
+            entry = self.active.pop(node, None)
+            if entry is not None:
+                module = node.split("::")[0]
+                self.durations[module] = self.durations.get(module, 0.0) + stamp - entry[0]
+        else:
+            prev_stamp = self.active[node][0] if node in self.active else stamp
+            self.active[node] = (prev_stamp, phase)
+
+    def _read_file(self, path: Path) -> None:
+        offset = self.offsets.get(path, 0)
+        with path.open("rb") as handle:
+            handle.seek(offset)
             for raw in handle:
                 if not raw.endswith(b"\n"):
                     break
                 stamp, node, phase = json.loads(raw)
-                self.offset += len(raw)
-                self.current = f"{node} [{phase}]"
-                if phase == "start":
-                    self.started = stamp
-                    self.count += 1
-                elif phase == "done" and self.started is not None:
-                    module = node.split("::")[0]
-                    self.durations[module] = self.durations.get(module, 0.0) + stamp - self.started
-                    self.started = None
+                offset += len(raw)
+                self._apply_event(stamp, node, phase)
+        self.offsets[path] = offset
+
+    def update(self) -> None:
+        for source in self._sources():
+            self._read_file(source)
 
 
 def _watch(
@@ -339,7 +369,11 @@ def _watch(
     while proc.poll() is None:
         progress.update()
         now = time.monotonic()
-        if now >= end or (progress.started is not None and now - progress.started >= test_limit):
+        stalled = progress.stalled(now, test_limit)
+        if stalled is not None:
+            print(f"\n[TIMEOUT] pytest {stalled}", file=sys.stderr, flush=True)
+            return 124
+        if now >= end:
             print(f"\n[TIMEOUT] pytest {progress.current}", file=sys.stderr, flush=True)
             return 124
         time.sleep(0.1)

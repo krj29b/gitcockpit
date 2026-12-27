@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,20 +23,31 @@ from gitcockpit.modals import (
 )
 
 
+def _active_workers(app: GitRepoBrowserApp) -> list[str]:
+    return [f"{w.name}({w.group}:{w.state.name})" for w in app.workers if not w.is_finished]
+
+
 @asynccontextmanager
 async def _run_app(app):
     app.animation_level = "none"
-    async with asyncio.timeout(30), app.run_test(size=(120, 50)) as pilot:
-        await _settle(pilot)
-        try:
-            yield pilot
-        finally:
-            # Refresh can enqueue a preview after the data assertions pass.
-            await pilot.pause()
-            await wait_until(
-                "preview teardown",
-                lambda: not any(w.group == "detail" and not w.is_finished for w in app.workers),
-            )
+    try:
+        async with asyncio.timeout(30), app.run_test(size=(120, 50)) as pilot:
+            await _settle(pilot)
+            try:
+                yield pilot
+            finally:
+                # Refresh can enqueue a preview after the data assertions pass.
+                await pilot.pause()
+                await wait_until(
+                    "preview teardown",
+                    lambda: not any(w.group == "detail" and not w.is_finished for w in app.workers),
+                    state=lambda: _active_workers(app),
+                )
+    except TimeoutError:
+        tasks = [t.get_name() for t in asyncio.all_tasks()]
+        pytest.fail(
+            f"app scenario timed out after 30s, tasks={tasks}, workers={_active_workers(app)}"
+        )
 
 
 async def _settle(pilot, name="") -> None:
@@ -1144,8 +1156,22 @@ def test_refresh_during_locked_issue_save(repo: Path, monkeypatch: pytest.Monkey
     import threading
 
     async def scenario() -> None:
+        t0 = time.monotonic()
+        milestones: dict[str, float] = {}
+
+        def mark(name: str) -> None:
+            milestones[name] = round(time.monotonic() - t0, 4)
+
+        def fail_timeout(step: str, target_app: GitRepoBrowserApp) -> None:
+            tasks = [t.get_name() for t in asyncio.all_tasks()]
+            pytest.fail(
+                f"locked-save timed out at {step}, milestones={milestones}, "
+                f"tasks={tasks}, workers={_active_workers(target_app)}"
+            )
+
         app = GitRepoBrowserApp(str(repo))
         async with _run_app(app):
+            mark("initial_refresh")
             store = app.issue_store
             save = store._save_unlocked
             configure = store.configure
@@ -1165,17 +1191,32 @@ def test_refresh_during_locked_issue_save(repo: Path, monkeypatch: pytest.Monkey
             monkeypatch.setattr(store, "_save_unlocked", locked_save)
             monkeypatch.setattr(store, "configure", observe_configure)
             task = asyncio.create_task(asyncio.to_thread(store.add_issue, "locked", ""))
+            worker = None
             try:
-                assert await asyncio.to_thread(saving.wait, 5)
+                if not await asyncio.to_thread(saving.wait, 5):
+                    fail_timeout("lock_acquired", app)
+                mark("lock_acquired")
                 worker = app.refresh_all_data()
-                assert await asyncio.to_thread(configuring.wait, 5)
+                if not await asyncio.to_thread(configuring.wait, 5):
+                    fail_timeout("configure_entered", app)
+                mark("configure_entered")
                 await asyncio.sleep(0)
                 assert not task.done()
             finally:
                 release.set()
-                await asyncio.wait_for(task, 10)
-            await asyncio.wait_for(worker.wait(), 10)
+                mark("save_released")
+                try:
+                    await asyncio.wait_for(task, 10)
+                except TimeoutError:
+                    fail_timeout("save_join", app)
+            assert worker is not None
+            try:
+                await asyncio.wait_for(worker.wait(), 10)
+            except TimeoutError:
+                fail_timeout("worker_finished", app)
+            mark("worker_finished")
             assert app.local_issues_cache[0]["title"] == "locked"
+        mark("app_shutdown")
         # Late preview completion must be harmless once the detail pane is gone.
         app._show_detail("late result")
 

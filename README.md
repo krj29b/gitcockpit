@@ -132,11 +132,11 @@ uv run pyright
 
 ### Quality gate
 
-Run `uv run python scripts/quality_gate.py` for all static checks and the full test suite with branch coverage. Each static command has a two-minute limit. Pytest prints test names and the 15 slowest phases. If a test stalls, pytest dumps thread stacks after 30 seconds. An independent watchdog stops the test process tree at 45 seconds including setup and teardown. The pytest stage has a 15-minute limit.
+Run `uv run python scripts/quality_gate.py` for all static checks and the full test suite with branch coverage across two pytest workers (`-n 2`). Each static command has a two-minute limit. Pytest prints test names and the 15 slowest phases. If a test stalls, pytest dumps thread stacks after 30 seconds. An independent watchdog stops the test process tree at 45 seconds per active test including setup and teardown. The pytest stage has a 15-minute limit.
 
-Each run has its own directory under `build/quality/`. Look in `summary.txt` for step and module timings and `progress.jsonl` for the last test and phase. A completed pytest run also writes `junit.xml` and `.coverage`. On failure, CI retains the timing summary and progress file for seven days.
+Each run has its own directory under `build/quality/`. Look in `summary.txt` for step and module timings and `progress*.jsonl` for each worker's last test and phase. A completed pytest run also writes `junit.xml` and `.coverage`. On failure, CI retains the timing summary and progress files for seven days.
 
-For a focused check, copy the test name from the log. This command runs only the pagination scenario.
+For a focused serial check, copy the test name from the log. This command runs only the pagination scenario.
 
 ```sh
 uv run python -m pytest -vv --durations=10 -o faulthandler_timeout=30 tests/test_app.py::test_load_more_commits

@@ -161,3 +161,21 @@ def test_collection_deadline(tmp_path):
     )
     assert result.returncode == 124
     assert "collection" in result.stdout
+
+
+def test_progress_tracks_multiple_workers(tmp_path):
+    base = tmp_path / "progress.jsonl"
+    base.touch()
+    gw0 = tmp_path / "progress.gw0.jsonl"
+    gw1 = tmp_path / "progress.gw1.jsonl"
+    gw0.write_text('[1,"a::slow","start"]\n[1.5,"a::slow","call"]\n', encoding="utf-8")
+    gw1.write_text('[2,"b::fast","start"]\n[3,"b::fast","done"]\n', encoding="utf-8")
+    (tmp_path / "progress.port").write_text("12345", encoding="utf-8")
+
+    progress = gate.Progress(base)
+    progress.update()
+    assert progress.started == 1
+    assert progress.stalled(50, 45) == "a::slow [call]"
+    assert progress.stalled(10, 45) is None
+    assert progress.count == 2
+    assert progress.durations == {"b": 1}
