@@ -15,6 +15,7 @@ src/gitcockpit/
   git.py        AsyncGitHelper: async wrapper over the `git` CLI
   issues.py     LocalIssueStore: JSON store at .git/local_issues.json
   modals.py     ModalScreens: new/delete branch, commit, new issue
+  widgets.py    Toolbar: button row that wraps to the available width
 tests/          pytest suite (real temp git repos + Textual pilot)
 scripts/quality_gate.py  strict quality gate runner
 .github/        CI (quality gate matrix, pip-audit, gitleaks) + dependabot
@@ -38,7 +39,8 @@ async with GitRepoBrowserApp(".").run_test() as pilot:
 - All git calls go through `AsyncGitHelper.run_git`; never block the event loop (use `asyncio.to_thread` for file IO).
 - Long operations run as Textual `@work` workers; use `exclusive=True` with a `group` where results can race.
 - UI logic stays in `app.py`/`modals.py`; `git.py` and `issues.py` must not import Textual.
-- Each modal owns its CSS via the `CSS` class attribute.
+- Each modal owns its CSS via the `CSS` class attribute and extends `CancellableModal`, so `Esc` cancels it.
+- Add tab-specific actions to `TAB_ACTIONS` in `app.py`, so the footer shows them only where they work.
 - Version lives only in `src/gitcockpit/__init__.py`.
 - Keep dependencies minimal (`textual`, `rich`). Shell out to `git` / `gh` rather than adding libraries.
 

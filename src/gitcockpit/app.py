@@ -8,7 +8,8 @@ import os
 import shlex
 import shutil
 import subprocess
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 from rich.syntax import Syntax
@@ -59,12 +60,32 @@ from .tasks import (
     format_command,
     resolve_llm_command,
 )
+from .widgets import Toolbar
 
 HIDDEN_DIRS = frozenset(
     {".git", "__pycache__", ".venv", "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 )
 FILE_MODES = ("content", "blame", "history")
 PAGE_SIZE = 100
+# Actions that only work on some tabs. Elsewhere they are disabled and left out of the footer.
+TAB_ACTIONS: dict[str, frozenset[str]] = {
+    "load_more": frozenset({"tab-commits"}),
+    "cherry_pick": frozenset({"tab-commits"}),
+    "revert_commit": frozenset({"tab-commits"}),
+    "reset_commit": frozenset({"tab-commits"}),
+    "toggle_stage": frozenset({"tab-status"}),
+    "stage_all": frozenset({"tab-status"}),
+    "unstage_all": frozenset({"tab-status"}),
+    "discard_file": frozenset({"tab-status", "tab-issues"}),
+    "delete_branch": frozenset({"tab-branches", "tab-tags"}),
+    "git_fetch": frozenset({"tab-branches"}),
+    "merge_branch": frozenset({"tab-branches"}),
+    "rebase_branch": frozenset({"tab-branches"}),
+    "cycle_file_mode": frozenset({"tab-files"}),
+    "edit_issue": frozenset({"tab-files", "tab-status", "tab-search", "tab-issues"}),
+    "toggle_issue_state": frozenset({"tab-issues"}),
+    "open_gh_issue": frozenset({"tab-issues"}),
+}
 _STATUS_ACTION_BUTTONS = (
     "#btn-stage",
     "#btn-stage-all",
@@ -122,46 +143,39 @@ class GitRepoBrowserApp(App):
         background: $surface;
         padding: 0 1;
     }
-    .toolbar {
-        height: 3;
-        padding: 0 1;
-        align: left middle;
-        background: $surface-darken-1;
-    }
-    .toolbar Button {
-        margin-right: 1;
-    }
     """
 
+    # Tab-specific keys come first so a narrow footer clips the general ones.
+    # Keys with show=False are on the toolbars and in the command palette's key list.
     BINDINGS = [
-        Binding("q", "quit", "Quit"),
-        Binding("/", "focus_search", "Search"),
-        Binding("escape", "clear_search", "Clear Search", show=False),
-        Binding("r", "refresh_all", "Refresh"),
-        Binding("b", "new_branch", "New Branch"),
-        Binding("d", "delete_branch", "Delete Branch"),
-        Binding("p", "git_pull", "Pull"),
-        Binding("P", "git_push", "Push"),
-        Binding("space", "toggle_stage", "Stage/Unstage"),
-        Binding("C", "open_commit", "Commit"),
+        Binding("space", "toggle_stage", "Stage"),
         Binding("a", "stage_all", "Stage All"),
         Binding("u", "unstage_all", "Unstage All"),
         Binding("x", "discard_file", "Discard"),
-        Binding("f", "git_fetch", "Fetch"),
         Binding("y", "cherry_pick", "Cherry-pick"),
         Binding("v", "revert_commit", "Revert"),
-        Binding("m", "cycle_file_mode", "File View Mode"),
-        Binding("L", "load_more", "Load More"),
         Binding("R", "reset_commit", "Reset"),
+        Binding("L", "load_more", "Load More"),
+        Binding("d", "delete_branch", "Delete"),
+        Binding("f", "git_fetch", "Fetch"),
         Binding("M", "merge_branch", "Merge"),
         Binding("B", "rebase_branch", "Rebase"),
-        Binding("t", "new_tag", "New Tag"),
-        Binding("s", "stash_push", "Stash"),
-        Binding("i", "toggle_issues", "Toggle Issues"),
-        Binding("n", "new_issue", "New Issue"),
-        Binding("e", "edit_issue", "Edit Issue"),
-        Binding("c", "toggle_issue_state", "Close/Reopen Issue"),
+        Binding("m", "cycle_file_mode", "View Mode"),
+        Binding("e", "edit_issue", "Edit"),
+        Binding("c", "toggle_issue_state", "Close/Reopen"),
         Binding("o", "open_gh_issue", "Open in Browser"),
+        Binding("C", "open_commit", "Commit"),
+        Binding("p", "git_pull", "Pull"),
+        Binding("P", "git_push", "Push"),
+        Binding("/", "focus_search", "Search"),
+        Binding("r", "refresh_all", "Refresh"),
+        Binding("q", "quit", "Quit"),
+        Binding("b", "new_branch", "New Branch", show=False),
+        Binding("t", "new_tag", "New Tag", show=False),
+        Binding("s", "stash_push", "Stash", show=False),
+        Binding("n", "new_issue", "New Issue", show=False),
+        Binding("i", "toggle_issues", "Toggle Issues", show=False),
+        Binding("escape", "clear_search", "Clear Search", show=False),
     ]
 
     def __init__(
@@ -210,6 +224,8 @@ class GitRepoBrowserApp(App):
         self._git_op_lock = asyncio.Lock()
         self._issue_op_lock = asyncio.Lock()
         self._checks_generation = 0
+        self._commit_draft: tuple[str, bool] = ("", False)
+        self._tabs: TabbedContent | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -222,14 +238,14 @@ class GitRepoBrowserApp(App):
                 )
                 with TabbedContent(id="tabs"):
                     with TabPane("Commits", id="tab-commits"):
-                        with Horizontal(classes="toolbar"):
+                        with Toolbar():
                             yield Button("Load More (L)", id="btn-load-more")
                             yield Button("Cherry-pick (y)", id="btn-cherry-pick")
                             yield Button("Revert (v)", id="btn-revert")
                             yield Button("Reset (R)", id="btn-reset", variant="error")
                         yield DataTable(id="commits-table", cursor_type="row")
                     with TabPane("Status", id="tab-status"):
-                        with Horizontal(classes="toolbar"):
+                        with Toolbar():
                             yield Button("Stage / Unstage (Space)", id="btn-stage")
                             yield Button("Stage All (a)", id="btn-stage-all")
                             yield Button("Unstage All (u)", id="btn-unstage-all")
@@ -239,7 +255,7 @@ class GitRepoBrowserApp(App):
                             yield Button("Commit (Shift+C)", id="btn-commit", variant="primary")
                         yield DataTable(id="status-table", cursor_type="row")
                     with TabPane("Branches", id="tab-branches"):
-                        with Horizontal(classes="toolbar"):
+                        with Toolbar():
                             yield Button("+ New (b)", id="btn-new-branch", variant="primary")
                             yield Button("Switch (Enter)", id="btn-switch-branch")
                             yield Button("Delete (d)", id="btn-delete-branch", variant="error")
@@ -250,13 +266,13 @@ class GitRepoBrowserApp(App):
                             yield Button("Rebase (B)", id="btn-rebase")
                         yield DataTable(id="branches-table", cursor_type="row")
                     with TabPane("Tags", id="tab-tags"):
-                        with Horizontal(classes="toolbar"):
+                        with Toolbar():
                             yield Button("+ New (t)", id="btn-new-tag", variant="primary")
                             yield Button("Delete (d)", id="btn-delete-tag", variant="error")
                             yield Button("Push", id="btn-push-tag")
                         yield DataTable(id="tags-table", cursor_type="row")
                     with TabPane("Stashes", id="tab-stashes"):
-                        with Horizontal(classes="toolbar"):
+                        with Toolbar():
                             yield Button("Stash (s)", id="btn-stash-push", variant="primary")
                             yield Button("Pop", id="btn-stash-pop")
                             yield Button("Apply", id="btn-stash-apply")
@@ -271,12 +287,12 @@ class GitRepoBrowserApp(App):
                         )
                         yield DataTable(id="repo-search-table", cursor_type="row")
                     with TabPane("Tasks", id="tab-tasks"):
-                        with Horizontal(classes="toolbar"):
+                        with Toolbar():
                             yield Button("Run (Enter)", id="btn-run-task", variant="primary")
                             yield Button("Cancel", id="btn-cancel-task", variant="error")
                         yield DataTable(id="tasks-table", cursor_type="row")
                     with TabPane("Issues", id="tab-issues"):
-                        with Horizontal(classes="toolbar"):
+                        with Toolbar():
                             yield Button("+ New (n)", id="btn-new-issue", variant="primary")
                             yield Button("Edit (e)", id="btn-edit-issue")
                             yield Button("Delete (x)", id="btn-delete-issue", variant="error")
@@ -287,16 +303,27 @@ class GitRepoBrowserApp(App):
                         yield DataTable(id="issues-table", cursor_type="row")
             with Vertical(id="right-pane"):
                 yield RichLog(id="detail-view", wrap=False, highlight=True, markup=False)
-        yield Footer()
+        yield Footer(compact=True)
 
     def _load_themes(self) -> None:
         use_namib_night(self)
 
     def on_mount(self) -> None:
+        self._tabs = self.query_one("#tabs", TabbedContent)
         self._setup_tables()
         self._apply_issue_tab_visibility()
         self.refresh_all_data()
         self._load_themes()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        allowed = TAB_ACTIONS.get(action)
+        if allowed is None or self._tabs is None:
+            return super().check_action(action, parameters)
+        return self._tabs.active in allowed
+
+    @on(TabbedContent.TabActivated, "#tabs")
+    def on_tab_activated(self) -> None:
+        self.refresh_bindings()
 
     async def on_unmount(self) -> None:
         await self.process_coordinator.shutdown()
@@ -376,6 +403,51 @@ class GitRepoBrowserApp(App):
             return None
         key = tbl.ordered_rows[tbl.cursor_row].key.value
         return key if isinstance(key, str) else None
+
+    def _refill_table(
+        self,
+        table_id: str,
+        rows: Sequence[tuple[str, tuple[str, ...]]],
+        selected: str | None,
+        *,
+        target: str | None = None,
+        missing_to_top: bool = False,
+    ) -> str | None:
+        """Replace all rows, keep the cursor on the selected item, and return its new key.
+
+        `target` is the item's key in the new rows when that differs from `selected`. If the
+        item is gone, the cursor stays at the same height unless `missing_to_top` is set.
+        """
+        tbl = self.query_one(table_id, DataTable)
+        keep = selected is not None and self._visible_row_key(table_id) == selected
+        old_row = tbl.cursor_row
+        # Rebuilding highlights row 0 first, which would briefly select the wrong item.
+        with tbl.prevent(DataTable.RowHighlighted) if keep else nullcontext():
+            tbl.clear()
+            for key, cells in rows:
+                tbl.add_row(*cells, key=key)
+            if not keep or not rows:
+                return None
+            keys = [key for key, _ in rows]
+            wanted = target or selected
+            if wanted in keys:
+                row = keys.index(wanted)
+            else:
+                row = 0 if missing_to_top else min(old_row, len(keys) - 1)
+            tbl.move_cursor(row=row)
+        self.call_after_refresh(self._preview_current_row, table_id)
+        return keys[row]
+
+    def _preview_current_row(self, table_id: str) -> None:
+        """Refresh the preview for a refilled table if its tab is showing."""
+        tab_id = f"tab-{table_id.removeprefix('#').removesuffix('-table')}"
+        if not self.is_running or not self._on_tab(tab_id):
+            return
+        if self._visible_row_key(table_id) is None:
+            return
+        tbl = self.query_one(table_id, DataTable)
+        row_key = tbl.ordered_rows[tbl.cursor_row].key
+        tbl.post_message(DataTable.RowHighlighted(tbl, tbl.cursor_row, row_key))
 
     def _current_commit_target(self) -> str | None:
         visible = self._visible_row_key("#commits-table")
@@ -613,110 +685,110 @@ class GitRepoBrowserApp(App):
         if issue_err and self.issues_enabled:
             self.notify(f"Local issues error: {issue_err}", severity="error")
 
+    def _status_key_for(self, path: str) -> str | None:
+        return next((k for k, e in self.status_entries.items() if e.path == path), None)
+
     def _render_status(self, result: StatusResult) -> None:
-        status_tbl = self.query_one("#status-table", DataTable)
-        status_tbl.clear()
-        self.status_map.clear()
-        self.status_entries.clear()
-        self.selected_status_path = None
-        self.selected_status_entry = None
-
+        self.status_error = None if result.ok else result.error
+        self._set_status_actions_enabled(result.ok)
+        entries = result.entries if result.ok else []
+        self._fill_status_rows(entries)
+        table = self.query_one("#status-table", DataTable)
         if not result.ok:
-            self.status_error = result.error
-            self._set_status_actions_enabled(False)
-            status_tbl.add_row("ERR", f"Status unavailable: {result.error}")
-            return
+            table.add_row("ERR", f"Status unavailable: {result.error}")
+        elif not entries:
+            table.add_row("--", "Working tree clean")
 
-        self.status_error = None
-        self._set_status_actions_enabled(True)
-        if not result.entries:
-            status_tbl.add_row("--", "Working tree clean")
-            return
-
-        for idx, entry in enumerate(result.entries):
-            row_key = str(idx)
-            self.status_entries[row_key] = entry
-            self.status_map[entry.path] = entry.status
-            status_tbl.add_row(entry.status, entry.display_path, key=row_key)
+    def _fill_status_rows(self, entries: list[StatusEntry]) -> None:
+        previous = self._current_status_entry()
+        previous_key = self._visible_row_key("#status-table") if previous else None
+        self.status_entries = {str(idx): entry for idx, entry in enumerate(entries)}
+        self.status_map = {entry.path: entry.status for entry in entries}
+        # Row keys are positions, so find the same file by path. "gone" matches no row.
+        target = (self._status_key_for(previous.path) if previous else None) or "gone"
+        rows = [(k, (e.status, e.display_path)) for k, e in self.status_entries.items()]
+        key = self._refill_table("#status-table", rows, previous_key, target=target)
+        selected = self.status_entries[key] if key else None
+        self.selected_status_entry = selected
+        self.selected_status_path = selected.path if selected else None
 
     def _render_tasks(self) -> None:
-        tbl = self.query_one("#tasks-table", DataTable)
-        tbl.clear()
-        self.selected_task_idx = None
+        rows = []
         for idx, task in enumerate(self.tasks_cache):
             cmd = task["cmd"]
             cmd_str = " ".join(str(part) for part in cmd) if isinstance(cmd, list) else str(cmd)
-            tbl.add_row(str(task["source"]), str(task["name"]), cmd_str, key=str(idx))
+            rows.append((str(idx), (str(task["source"]), str(task["name"]), cmd_str)))
+        selected = None if self.selected_task_idx is None else str(self.selected_task_idx)
+        key = self._refill_table("#tasks-table", rows, selected)
+        self.selected_task_idx = None if key is None else int(key)
 
     def _render_tags(self) -> None:
-        tbl = self.query_one("#tags-table", DataTable)
-        tbl.clear()
-        self.selected_tag = None
-        for t in self.tags_cache:
-            tbl.add_row(t["name"], t["hash"], t["date"], t["subject"], key=t["name"])
+        rows = [
+            (t["name"], (t["name"], t["hash"], t["date"], t["subject"])) for t in self.tags_cache
+        ]
+        self.selected_tag = self._refill_table("#tags-table", rows, self.selected_tag)
 
     def _render_stashes(self) -> None:
-        tbl = self.query_one("#stashes-table", DataTable)
-        tbl.clear()
-        self.selected_stash = None
-        for s in self.stashes_cache:
-            tbl.add_row(s["ref"], s["date"], s["message"], key=s["ref"])
+        rows = [(s["ref"], (s["ref"], s["date"], s["message"])) for s in self.stashes_cache]
+        self.selected_stash = self._refill_table(
+            "#stashes-table", rows, self.selected_stash, target=self._moved_stash_ref()
+        )
+
+    def _moved_stash_ref(self) -> str | None:
+        """Stash refs are positions that shift on push/drop, so follow the message."""
+        selected = self.selected_stash
+        if selected is None or self._visible_row_key("#stashes-table") != selected:
+            return None
+        message = self.query_one("#stashes-table", DataTable).get_row(selected)[2]
+        refs = [s["ref"] for s in self.stashes_cache if s["message"] == message]
+        return refs[0] if refs and selected not in refs else None
 
     def _render_commits(self) -> None:
-        commits_tbl = self.query_one("#commits-table", DataTable)
-        commits_tbl.clear()
-        self.selected_commit = None
         q = self.search_query
-        for c in self.commits_cache:
-            if (
-                not q
-                or q in c["hash"].lower()
-                or q in c.get("full_hash", "").lower()
-                or q in c["author"].lower()
-                or q in c["subject"].lower()
-            ):
-                key = c.get("full_hash") or c["hash"]
-                commits_tbl.add_row(c["hash"], c["author"], c["date"], c["subject"], key=key)
+        rows = [
+            (c.get("full_hash") or c["hash"], (c["hash"], c["author"], c["date"], c["subject"]))
+            for c in self.commits_cache
+            if not q
+            or any(q in c.get(f, "").lower() for f in ("hash", "full_hash", "author", "subject"))
+        ]
+        self.selected_commit = self._refill_table(
+            "#commits-table", rows, self.selected_commit, missing_to_top=True
+        )
 
     def _render_branches(self) -> None:
-        branches_tbl = self.query_one("#branches-table", DataTable)
-        branches_tbl.clear()
-        self.selected_branch = None
         q = self.search_query
-        for b in self.branches_cache:
-            if (
-                not q
-                or q in b["name"].lower()
-                or q in b["hash"].lower()
-                or q in b["subject"].lower()
-            ):
-                marker = "*" if b["current"] else ""
-                branches_tbl.add_row(
-                    marker, b["name"], b["hash"], b["sync"], b["subject"], key=b["name"]
-                )
+        rows = [
+            (
+                b["name"],
+                ("*" if b["current"] else "", b["name"], b["hash"], b["sync"], b["subject"]),
+            )
+            for b in self.branches_cache
+            if not q or any(q in b[f].lower() for f in ("name", "hash", "subject"))
+        ]
+        self.selected_branch = self._refill_table("#branches-table", rows, self.selected_branch)
 
     def _render_issues(self) -> None:
         self.issues_cache = self.local_issues_cache + self.gh_issues
-        issues_tbl = self.query_one("#issues-table", DataTable)
-        issues_tbl.clear()
-        self.selected_issue_id = None
-        self.selected_gh_issue_id = None
         q = self.search_query
+        rows = []
         for item in self.issues_cache:
-            haystack = (
-                f"#{item['id']} {item['status']} {item.get('label', '')} "
-                f"{item.get('source', 'local')} {item['title']}"
-            ).lower()
+            label, source = item.get("label", ""), item.get("source", "local")
+            haystack = f"#{item['id']} {item['status']} {label} {source} {item['title']}".lower()
             if not q or q in haystack:
-                key = f"{item['source']}:{item['id']}"
-                issues_tbl.add_row(
-                    f"#{item['id']}",
-                    item["status"].upper(),
-                    item.get("label", ""),
-                    item.get("source", "local"),
-                    item["title"],
-                    key=key,
-                )
+                cells = (f"#{item['id']}", item["status"].upper(), label, source, item["title"])
+                rows.append((f"{item['source']}:{item['id']}", cells))
+
+        selected = None
+        if self.selected_issue_id is not None:
+            selected = f"local:{self.selected_issue_id}"
+        elif self.selected_gh_issue_id is not None:
+            selected = f"github:{self.selected_gh_issue_id}"
+        self._select_issue_key(self._refill_table("#issues-table", rows, selected))
+
+    def _select_issue_key(self, key: str | None) -> None:
+        source, _, raw_id = (key or "").partition(":")
+        self.selected_issue_id = int(raw_id) if source == "local" else None
+        self.selected_gh_issue_id = int(raw_id) if source == "github" else None
 
     # -----------------------------------------------------------------
     # Selection & Preview Workers
@@ -990,19 +1062,34 @@ class GitRepoBrowserApp(App):
 
             ai_drafter = _draft
 
-        def on_commit_close(result: tuple[str, bool] | None) -> None:
-            if result:
-                msg, amend = result
-                self._git_op_worker(
-                    "Commit",
-                    lambda: self.git.commit(msg, amend=amend),
-                    success_msg="Commit amended." if amend else "Commit created.",
-                )
-
-        self.push_screen(
-            CommitModal(last, ai_drafter=ai_drafter, ai_tool_label=ai_tool_label),
-            on_commit_close,
+        modal = CommitModal(
+            last,
+            ai_drafter=ai_drafter,
+            ai_tool_label=ai_tool_label,
+            draft=self._commit_draft,
+            nothing_staged=not await self.git.has_staged_changes(),
         )
+
+        def on_commit_close(result: tuple[str, bool] | None) -> None:
+            if result is None:
+                self._commit_draft = (modal.cancelled_message, False)
+                return
+            msg, amend = result
+            # Kept until git accepts it, so a failing hook does not lose the message.
+            self._commit_draft = result
+
+            async def commit() -> tuple[bool, str]:
+                ok, out = await self.git.commit(msg, amend=amend)
+                if ok:
+                    self._commit_draft = ("", False)
+                    return ok, out
+                return ok, f"{out}\nYour message is kept. Reopen the commit dialog to retry."
+
+            self._git_op_worker(
+                "Commit", commit, success_msg="Commit amended." if amend else "Commit created."
+            )
+
+        self.push_screen(modal, on_commit_close)
 
     @work(group="git_ops")
     async def _git_op_worker(
@@ -1468,22 +1555,35 @@ class GitRepoBrowserApp(App):
             return
         self._open_gh_issue_worker(gh_id)
 
+    async def _run_gh(self, *args: str) -> str | None:
+        """Run the GitHub CLI and return its output, or notify and return None on failure."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "gh",
+                *args,
+                cwd=self.git.repo_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError:
+            self.notify(
+                "GitHub CLI (gh) not found. Install it from https://cli.github.com.",
+                severity="error",
+            )
+            return None
+        except OSError as exc:
+            self.notify(f"Could not start gh: {exc}", severity="error")
+            return None
+        stdout, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            message = stderr.decode(errors="replace").strip()
+            self.notify(f"gh CLI failed: {message}", severity="error")
+            return None
+        return stdout.decode(errors="replace")
+
     @work(exclusive=True)
     async def _open_gh_issue_worker(self, issue_id: int) -> None:
-        proc = await asyncio.create_subprocess_exec(
-            "gh",
-            "issue",
-            "view",
-            str(issue_id),
-            "--web",
-            cwd=self.git.repo_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            self.notify(f"gh CLI failed: {stderr.decode().strip()}", severity="error")
-        else:
+        if await self._run_gh("issue", "view", str(issue_id), "--web") is not None:
             self.notify(f"Opened GitHub issue #{issue_id} in browser.")
 
     @on(Button.Pressed, "#btn-stage")
@@ -1765,24 +1865,13 @@ class GitRepoBrowserApp(App):
     @work(exclusive=True)
     async def btn_sync_gh(self) -> None:
         self.notify("Fetching GitHub issues via `gh` CLI...")
-        proc = await asyncio.create_subprocess_exec(
-            "gh",
-            "issue",
-            "list",
-            "--limit",
-            "30",
-            "--json",
-            "number,title,state,body,labels",
-            cwd=self.git.repo_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        out = await self._run_gh(
+            "issue", "list", "--limit", "30", "--json", "number,title,state,body,labels"
         )
-        stdout, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            self.notify(f"gh CLI failed: {stderr.decode().strip()}", severity="error")
+        if out is None:
             return
         try:
-            raw = json.loads(stdout.decode())
+            raw = json.loads(out)
             self.gh_issues = [
                 {
                     "id": item["number"],

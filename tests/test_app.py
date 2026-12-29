@@ -1221,3 +1221,228 @@ def test_refresh_during_locked_issue_save(repo: Path, monkeypatch: pytest.Monkey
         app._show_detail("late result")
 
     asyncio.run(scenario())
+
+
+async def _open_tab(app, pilot, name: str) -> DataTable:
+    app.query_one("#tabs", TabbedContent).active = f"tab-{name}"
+    await pilot.pause()
+    table = app.query_one(f"#{name}-table", DataTable)
+    table.focus()
+    await pilot.pause()
+    return table
+
+
+def test_cursor_follows_file_through_repeated_staging(repo: Path) -> None:
+    for name in ("b.txt", "c.txt", "d.txt"):
+        (repo / name).write_text("x\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            table = await _open_tab(app, pilot, "status")
+            await pilot.press("down", "down")
+            assert app.selected_status_path == "c.txt"
+            for expected in ("A ", "??", "A "):  # no cursor movement in between
+                await pilot.press("space")
+                await _settle(pilot)
+                assert app.status_map["c.txt"] == expected
+                assert app.selected_status_path == "c.txt"
+                entry = app._current_status_entry()
+                assert entry is not None and entry.path == "c.txt"
+            assert table.has_focus
+
+    asyncio.run(scenario())
+
+
+def test_cursor_moves_to_neighbour_when_file_disappears(repo: Path) -> None:
+    (repo / "z.txt").write_text("x\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            await _open_tab(app, pilot, "status")
+            await pilot.press("down")
+            assert app.selected_status_path == "new.txt"
+            await pilot.press("x")
+            await _click_confirm(pilot)
+            await _settle(pilot)
+            assert "new.txt" not in app.status_map
+            assert app.selected_status_path == "z.txt"
+
+    asyncio.run(scenario())
+
+
+def test_commit_cursor_survives_refresh_and_previews_it(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            shown: list[str] = []
+            original = app._show_detail
+
+            def record(content, *args, **kwargs):
+                shown.append(content)
+                original(content, *args, **kwargs)
+
+            monkeypatch.setattr(app, "_show_detail", record)
+            table = await _open_tab(app, pilot, "commits")
+            await pilot.press("down")
+            first = app.selected_commit
+            assert first
+            shown.clear()
+            app.refresh_all_data()
+            await _settle(pilot)
+            await wait_until("preview", lambda: bool(shown) and first in shown[-1])
+            assert table.cursor_row == 1
+            assert app._current_commit_target() == first
+
+    asyncio.run(scenario())
+
+
+def test_stash_cursor_follows_message_when_refs_shift(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            await app.git.stash_push("older")
+            app.refresh_all_data()
+            await _settle(pilot)
+            await _open_tab(app, pilot, "stashes")
+            app.selected_stash = "stash@{0}"
+            (repo / "a.txt").write_text("again\n", encoding="utf-8")
+            await app.git.stash_push("newer")
+            app.refresh_all_data()
+            await _settle(pilot)
+            assert app.selected_stash == "stash@{1}"
+
+    asyncio.run(scenario())
+
+
+def test_footer_and_toolbars_fit_active_tab(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+
+            def keys() -> set[str]:
+                return {b.binding.action for b in app.screen.active_bindings.values()}
+
+            assert "cherry_pick" in keys()
+            assert "toggle_stage" not in keys()
+            await _open_tab(app, pilot, "status")
+            assert "toggle_stage" in keys()
+            assert "cherry_pick" not in keys()
+
+            for width in (80, 120):
+                await pilot.resize_terminal(width, 40)
+                for name in ("commits", "status", "branches", "tags", "stashes", "issues"):
+                    table = await _open_tab(app, pilot, name)
+                    pane = app.query_one(f"#tab-{name}")
+                    buttons = list(pane.query(Button))
+                    assert buttons
+                    for button in buttons:
+                        assert button.region.width > 0
+                        assert pane.region.contains_region(button.region), (width, button.id)
+                        assert button.region.bottom <= table.region.y
+                    if width == 120:
+                        palette = app.query_one("FooterKey.-command-palette")
+                        footer_keys = list(app.query("FooterKey").exclude(".-command-palette"))
+                        assert footer_keys
+                        # The palette key is docked on top of whatever reaches it.
+                        assert all(k.region.right <= palette.region.x for k in footer_keys)
+
+    asyncio.run(scenario())
+
+
+def test_escape_cancels_every_dialog(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            for modal in (
+                NewBranchModal(),
+                ConfirmDeleteBranchModal("x"),
+                ConfirmModal("Sure?"),
+                NewStashModal(),
+                CommitModal(),
+                NewIssueModal(),
+                NewTagModal(),
+                ResetModal("abc"),
+                TodoScannerModal([("a.txt", 1, "TODO")]),
+                PushUpstreamModal("main", ["origin"]),
+            ):
+                results: list[object] = []
+                app.push_screen(modal, results.append)
+                await pilot.pause()
+                assert app.screen is modal
+                await pilot.press("escape")
+                await pilot.pause()
+                assert app.screen is not modal
+                assert results == [None]
+
+    asyncio.run(scenario())
+
+
+def test_commit_message_survives_failure_and_cancel(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+
+            async def open_dialog() -> TextArea:
+                await pilot.press("C")
+                await wait_until("dialog", lambda: isinstance(app.screen, CommitModal))
+                await pilot.pause()
+                return app.screen.query_one("#commit-msg", TextArea)
+
+            area = await open_dialog()
+            assert app.screen.query("#nothing-staged")
+            area.text = "kept"
+            await pilot.click("#submit-commit")  # nothing staged, so git refuses
+            await _settle(pilot)
+            assert app.commits_cache[0]["subject"] == "second"
+
+            area = await open_dialog()
+            assert area.text == "kept"
+            area.text = "kept after cancel"
+            app.screen.query_one("#commit-amend", Checkbox).value = True
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+
+            await app.git.toggle_stage(" M", "a.txt")
+            area = await open_dialog()
+            assert area.text == "kept after cancel"
+            assert not app.screen.query_one("#commit-amend", Checkbox).value
+            assert not app.screen.query("#nothing-staged")
+            await pilot.click("#submit-commit")
+            await _settle(pilot)
+            await wait_until(
+                "commit", lambda: app.commits_cache[0]["subject"] == "kept after cancel"
+            )
+            assert (await open_dialog()).text == ""
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("gh"), PermissionError("denied")])
+def test_github_sync_without_working_gh(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    original = asyncio.create_subprocess_exec
+
+    async def fake_exec(*args, **kwargs):
+        if args[0] == "gh":
+            raise error
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            messages: list[str] = []
+            app.notify = lambda message, **_: messages.append(message)
+            app.query_one("#btn-sync-gh", Button).press()
+            await _settle(pilot, "btn_sync_gh")
+            assert any("gh" in m and "Fetching" not in m for m in messages)
+            assert app.is_running
+
+    asyncio.run(scenario())

@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 
 from textual import on, work
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static, TextArea
@@ -11,7 +12,20 @@ from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static, T
 from .tasks import MAX_AI_DIFF_CHARS
 
 
-class NewBranchModal(ModalScreen[str | None]):
+class CancellableModal[ResultT](ModalScreen[ResultT | None]):
+    """Base dialog: Esc and the `#cancel` button both dismiss with None."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#cancel")
+    def handle_cancel(self) -> None:
+        self.action_cancel()
+
+
+class NewBranchModal(CancellableModal[str]):
     CSS = """
     NewBranchModal {
         align: center middle;
@@ -53,10 +67,6 @@ class NewBranchModal(ModalScreen[str | None]):
     def handle_enter(self) -> None:
         self._submit()
 
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(None)
-
     @on(Button.Pressed, "#create-branch")
     def handle_create(self) -> None:
         self._submit()
@@ -69,7 +79,7 @@ class NewBranchModal(ModalScreen[str | None]):
         self.dismiss(name)
 
 
-class ConfirmDeleteBranchModal(ModalScreen[str | None]):
+class ConfirmDeleteBranchModal(CancellableModal[str]):
     CSS = """
     ConfirmDeleteBranchModal {
         align: center middle;
@@ -104,10 +114,6 @@ class ConfirmDeleteBranchModal(ModalScreen[str | None]):
                 yield Button("Delete (-d)", variant="warning", id="delete-soft")
                 yield Button("Force (-D)", variant="error", id="delete-force")
 
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(None)
-
     @on(Button.Pressed, "#delete-soft")
     def handle_soft(self) -> None:
         self.dismiss("soft")
@@ -117,7 +123,7 @@ class ConfirmDeleteBranchModal(ModalScreen[str | None]):
         self.dismiss("force")
 
 
-class ConfirmModal(ModalScreen[bool]):
+class ConfirmModal(CancellableModal[bool]):
     """Generic yes/no confirmation for destructive actions."""
 
     CSS = """
@@ -156,16 +162,12 @@ class ConfirmModal(ModalScreen[bool]):
                 yield Button("Cancel", variant="default", id="cancel")
                 yield Button(self.confirm_label, variant="error", id="confirm")
 
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(False)
-
     @on(Button.Pressed, "#confirm")
     def handle_confirm(self) -> None:
         self.dismiss(True)
 
 
-class NewStashModal(ModalScreen[str | None]):
+class NewStashModal(CancellableModal[str]):
     CSS = """
     NewStashModal {
         align: center middle;
@@ -203,16 +205,12 @@ class NewStashModal(ModalScreen[str | None]):
     def handle_enter(self) -> None:
         self.handle_submit()
 
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(None)
-
     @on(Button.Pressed, "#submit-stash")
     def handle_submit(self) -> None:
         self.dismiss(self.query_one("#stash-msg", Input).value.strip())
 
 
-class CommitModal(ModalScreen[tuple[str, bool] | None]):
+class CommitModal(CancellableModal[tuple[str, bool]]):
     CSS = """
     CommitModal {
         align: center middle;
@@ -227,6 +225,9 @@ class CommitModal(ModalScreen[tuple[str, bool] | None]):
     #commit-dialog Label {
         margin-top: 1;
         text-style: bold;
+    }
+    #nothing-staged {
+        color: $text-warning;
     }
     #commit-msg {
         height: 6;
@@ -246,19 +247,27 @@ class CommitModal(ModalScreen[tuple[str, bool] | None]):
         last_message: str = "",
         ai_drafter: Callable[[], Awaitable[tuple[bool, str]]] | None = None,
         ai_tool_label: str | None = None,
+        *,
+        draft: tuple[str, bool] = ("", False),
+        nothing_staged: bool = False,
     ) -> None:
         super().__init__()
         self.last_message = last_message
         self.ai_drafter = ai_drafter
         self.ai_tool_label = ai_tool_label
-        self._draft = ""
+        self.initial_message, self.initial_amend = draft
+        self.nothing_staged = nothing_staged
+        self.cancelled_message = ""
+        self._draft = self.initial_message if self.initial_amend else ""
 
     def compose(self) -> ComposeResult:
         with Vertical(id="commit-dialog"):
             yield Static("Commit Staged Changes")
+            if self.nothing_staged:
+                yield Static("Nothing is staged. Stage files first, or amend.", id="nothing-staged")
             yield Label("Commit Message")
-            yield TextArea(id="commit-msg")
-            yield Checkbox("Amend last commit", id="commit-amend")
+            yield TextArea(self.initial_message, id="commit-msg")
+            yield Checkbox("Amend last commit", self.initial_amend, id="commit-amend")
             if self.ai_drafter is not None and self.ai_tool_label:
                 yield Static(
                     f"AI draft sends staged diff (up to {MAX_AI_DIFF_CHARS} chars) to: {self.ai_tool_label}",
@@ -272,9 +281,12 @@ class CommitModal(ModalScreen[tuple[str, bool] | None]):
     def on_mount(self) -> None:
         self.query_one("#commit-msg", TextArea).focus()
 
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(None)
+    def action_cancel(self) -> None:
+        # While amending, the box holds the old commit's message, so keep the draft under it.
+        amend = self.query_one("#commit-amend", Checkbox).value
+        text = self.query_one("#commit-msg", TextArea).text
+        self.cancelled_message = self._draft if amend else text
+        super().action_cancel()
 
     @on(Checkbox.Changed, "#commit-amend")
     def handle_amend_toggled(self, event: Checkbox.Changed) -> None:
@@ -310,7 +322,7 @@ class CommitModal(ModalScreen[tuple[str, bool] | None]):
         self.dismiss((msg, self.query_one("#commit-amend", Checkbox).value))
 
 
-class NewIssueModal(ModalScreen[dict[str, str] | None]):
+class NewIssueModal(CancellableModal[dict[str, str]]):
     CSS = """
     NewIssueModal {
         align: center middle;
@@ -363,10 +375,6 @@ class NewIssueModal(ModalScreen[dict[str, str] | None]):
                 yield Button("Cancel", variant="default", id="cancel")
                 yield Button(submit_label, variant="primary", id="create")
 
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(None)
-
     @on(Button.Pressed, "#create")
     def handle_create(self) -> None:
         title = self.query_one("#issue-title", Input).value.strip()
@@ -378,7 +386,7 @@ class NewIssueModal(ModalScreen[dict[str, str] | None]):
         self.dismiss({"title": title, "label": label, "body": body})
 
 
-class NewTagModal(ModalScreen[dict[str, str] | None]):
+class NewTagModal(CancellableModal[dict[str, str]]):
     CSS = """
     NewTagModal {
         align: center middle;
@@ -418,10 +426,6 @@ class NewTagModal(ModalScreen[dict[str, str] | None]):
     def on_mount(self) -> None:
         self.query_one("#tag-name", Input).focus()
 
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(None)
-
     @on(Input.Submitted)
     @on(Button.Pressed, "#create-tag")
     def handle_create(self) -> None:
@@ -432,7 +436,7 @@ class NewTagModal(ModalScreen[dict[str, str] | None]):
         self.dismiss({"name": name, "message": self.query_one("#tag-msg", Input).value.strip()})
 
 
-class ResetModal(ModalScreen[str | None]):
+class ResetModal(CancellableModal[str]):
     CSS = """
     ResetModal {
         align: center middle;
@@ -470,10 +474,6 @@ class ResetModal(ModalScreen[str | None]):
                 yield Button("Mixed", variant="warning", id="reset-mixed")
                 yield Button("Hard", variant="error", id="reset-hard")
 
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(None)
-
     @on(Button.Pressed, "#reset-soft")
     def handle_soft(self) -> None:
         self.dismiss("soft")
@@ -487,7 +487,7 @@ class ResetModal(ModalScreen[str | None]):
         self.dismiss("hard")
 
 
-class TodoScannerModal(ModalScreen[tuple[str, int, str] | None]):
+class TodoScannerModal(CancellableModal[tuple[str, int, str]]):
     CSS = """
     TodoScannerModal {
         align: center middle;
@@ -537,10 +537,6 @@ class TodoScannerModal(ModalScreen[tuple[str, int, str] | None]):
         if event.row_key and event.row_key.value is not None:
             self.dismiss(self.todos[int(event.row_key.value)])
 
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(None)
-
     @on(Button.Pressed, "#promote")
     def handle_promote(self) -> None:
         tbl = self.query_one("#todo-table", DataTable)
@@ -548,7 +544,7 @@ class TodoScannerModal(ModalScreen[tuple[str, int, str] | None]):
             self.dismiss(self.todos[tbl.cursor_row])
 
 
-class PushUpstreamModal(ModalScreen[str | None]):
+class PushUpstreamModal(CancellableModal[str]):
     """Confirm destination remote and tracking branch change before pushing with `-u`."""
 
     CSS = """
@@ -609,10 +605,6 @@ class PushUpstreamModal(ModalScreen[str | None]):
     def handle_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.row_key and isinstance(event.row_key.value, str):
             self.dismiss(event.row_key.value)
-
-    @on(Button.Pressed, "#cancel")
-    def handle_cancel(self) -> None:
-        self.dismiss(None)
 
     @on(Button.Pressed, "#confirm-push")
     def handle_confirm(self) -> None:

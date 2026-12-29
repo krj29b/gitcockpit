@@ -51,6 +51,8 @@ gitcockpit . --no-issues                # Start with Issues hidden
 3. Press **Shift+C**, enter a commit message, and submit it.
 4. Open **Commits** and highlight the new commit to inspect its file statistics and patch.
 
+If a commit fails or you cancel the dialog, GitCockpit keeps your message until you quit. Press **Shift+C** to continue with it.
+
 **Space acts on the whole file.** If the file already has staged changes, Space unstages it and keeps your working copy intact. The Status preview compares the working copy with `HEAD`, so it can include both staged and unstaged edits. For a partially staged file, check `git diff --cached` before committing.
 
 ## Explore the repository
@@ -67,11 +69,13 @@ Press **/** to filter commits, branches, and issues. Matching ignores case. Pres
 
 ## Keyboard shortcuts
 
+The footer lists the shortcuts for the current tab. Other shortcuts appear on the toolbar buttons.
+
 Uppercase shortcuts use **Shift**. In particular, **c** changes a local issue's state while **Shift+C** opens the commit dialog.
 
 | Key | Action |
 | --- | --- |
-| `/` / `Esc` | Focus search / clear the filter |
+| `/` / `Esc` | Focus search / clear the filter. In a dialog, `Esc` cancels |
 | `r` | Refresh repository data |
 | `Space` | Stage or unstage the highlighted file |
 | `Shift+C` | Open the commit dialog |

@@ -740,6 +740,11 @@ class AsyncGitHelper:
         untracked = await self._read_untracked_preview(filepath)
         return untracked if untracked is not None else "No diff available."
 
+    async def has_staged_changes(self) -> bool:
+        """False only when git confirms that the index matches HEAD."""
+        matches_head, _ = await self.run_git("diff", "--cached", "--quiet")
+        return not matches_head
+
     async def get_staged_diff(self, max_bytes: int = MAX_AI_DIFF_BYTES) -> tuple[bool, str, bool]:
         """Read staged diff bounded by max_bytes, surfacing git failures explicitly."""
         await self._ensure_context()
