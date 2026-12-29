@@ -83,7 +83,7 @@ async def wait_until(description, predicate, *, state=None, seconds=10):
         await asyncio.sleep(0.01)
 
 
-def _progress(item, phase):
+def _progress(node, phase):
     import json
     import time
 
@@ -93,28 +93,34 @@ def _progress(item, phase):
         if worker := os.getenv("PYTEST_XDIST_WORKER"):
             dest = dest.with_name(f"{dest.stem}.{worker}{dest.suffix}")
         with dest.open("a", encoding="utf-8") as handle:
-            print(json.dumps([time.monotonic(), item.nodeid, phase]), file=handle)
+            print(json.dumps([time.monotonic(), node, phase]), file=handle)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node):
+    """Runs in the xdist controller, also when a worker crashes mid-test."""
+    _progress(node.gateway.id, "down")
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item):
-    _progress(item, "setup")
+    _progress(item.nodeid, "setup")
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_call(item):
-    _progress(item, "call")
+    _progress(item.nodeid, "call")
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_teardown(item):
-    _progress(item, "teardown")
+    _progress(item.nodeid, "teardown")
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item):
-    _progress(item, "start")
+    _progress(item.nodeid, "start")
     try:
         return (yield)
     finally:
-        _progress(item, "done")
+        _progress(item.nodeid, "done")

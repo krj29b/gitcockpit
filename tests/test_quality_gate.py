@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
+import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -179,3 +181,65 @@ def test_progress_tracks_multiple_workers(tmp_path):
     assert progress.stalled(10, 45) is None
     assert progress.count == 2
     assert progress.durations == {"b": 1}
+
+
+def test_progress_drops_tests_of_dead_workers(tmp_path):
+    base = tmp_path / "progress.jsonl"
+    base.write_text('[3,"gw0","down"]\n', encoding="utf-8")
+    gw0 = tmp_path / "progress.gw0.jsonl"
+    gw0.write_text('[1,"a::crash","start"]\n', encoding="utf-8")
+    gw1 = tmp_path / "progress.gw1.jsonl"
+    gw1.write_text('[2,"b::slow","start"]\n', encoding="utf-8")
+
+    progress = gate.Progress(base)
+    progress.update()
+    assert progress.stalled(46.5, 45) is None
+    assert progress.stalled(47, 45) == "b::slow [start]"
+
+    # Events flushed before the crash but read after the "down" record stay ignored.
+    with gw0.open("a", encoding="utf-8") as output:
+        output.write('[1.5,"a::crash","call"]\n')
+    progress.update()
+    assert progress.started == 2
+
+
+def test_crashed_xdist_worker_leaves_no_active_test(tmp_path):
+    shutil.copy(Path(__file__).with_name("conftest.py"), tmp_path)
+    (tmp_path / "test_crash.py").write_text(
+        "import os\ndef test_crash(): os._exit(3)\ndef test_ok(): pass\n", encoding="utf-8"
+    )
+    base = tmp_path / "progress.jsonl"
+    base.touch()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "COV_"))}
+    env["GITCOCKPIT_TEST_PROGRESS"] = str(base)
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-n", "1", "--rootdir", str(tmp_path), str(tmp_path)],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 failed, 1 passed" in result.stdout
+    progress = gate.Progress(base)
+    progress.update()
+    assert progress.count == 2
+    assert progress.active == {}
+
+
+def test_stalled_test_is_reported_as_last_phase(tmp_path):
+    script = """
+import json, os, time
+from pathlib import Path
+base = Path(os.environ["GITCOCKPIT_TEST_PROGRESS"])
+now = time.monotonic()
+base.with_name("progress.gw0.jsonl").write_text(json.dumps([now, "a::slow", "call"]) + "\\n")
+events = [[now, "b::fast", "start"], [now, "b::fast", "done"]]
+base.with_name("progress.gw1.jsonl").write_text("".join(json.dumps(e) + "\\n" for e in events))
+time.sleep(20)
+"""
+    result = gate._pytest(tmp_path, (sys.executable, "-c", script), test_limit=0.25, stage_limit=8)
+    assert result.returncode == 124
+    assert "last phase a::slow [call]" in result.stdout

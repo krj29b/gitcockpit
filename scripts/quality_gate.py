@@ -311,17 +311,19 @@ def _run_static_gates() -> list[GateResult]:
 class Progress:
     path: Path
     offsets: dict[Path, int] = field(default_factory=dict)
-    active: dict[str, tuple[float, str]] = field(default_factory=dict)
+    # Each worker writes its own file and runs one test at a time: (start, node, phase).
+    active: dict[Path, tuple[float, str, str]] = field(default_factory=dict)
+    down: set[Path] = field(default_factory=set)
     current: str = "collection"
     count: int = 0
     durations: dict[str, float] = field(default_factory=dict)
 
     @property
     def started(self) -> float | None:
-        return min((stamp for stamp, _ in self.active.values()), default=None)
+        return min((stamp for stamp, _, _ in self.active.values()), default=None)
 
     def stalled(self, now: float, limit: float) -> str | None:
-        for node, (stamp, phase) in self.active.items():
+        for stamp, node, phase in self.active.values():
             if now - stamp >= limit:
                 return f"{node} [{phase}]"
         return None
@@ -331,19 +333,22 @@ class Progress:
         candidates = [self.path, *sorted(self.path.parent.glob(pattern))]
         return [p for p in candidates if p.is_file() and p.suffix == self.path.suffix]
 
-    def _apply_event(self, stamp: float, node: str, phase: str) -> None:
+    def _apply_event(self, source: Path, stamp: float, node: str, phase: str) -> None:
+        if phase == "down":  # written by the xdist controller; node is the worker id
+            self.down.add(self.path.with_name(f"{self.path.stem}.{node}{self.path.suffix}"))
+            return
         self.current = f"{node} [{phase}]"
         if phase == "start":
-            self.active[node] = (stamp, phase)
+            self.active[source] = (stamp, node, phase)
             self.count += 1
         elif phase == "done":
-            entry = self.active.pop(node, None)
+            entry = self.active.pop(source, None)
             if entry is not None:
                 module = node.split("::")[0]
                 self.durations[module] = self.durations.get(module, 0.0) + stamp - entry[0]
         else:
-            prev_stamp = self.active[node][0] if node in self.active else stamp
-            self.active[node] = (prev_stamp, phase)
+            prev_stamp = self.active[source][0] if source in self.active else stamp
+            self.active[source] = (prev_stamp, node, phase)
 
     def _read_file(self, path: Path) -> None:
         offset = self.offsets.get(path, 0)
@@ -354,12 +359,15 @@ class Progress:
                     break
                 stamp, node, phase = json.loads(raw)
                 offset += len(raw)
-                self._apply_event(stamp, node, phase)
+                self._apply_event(path, stamp, node, phase)
         self.offsets[path] = offset
 
     def update(self) -> None:
         for source in self._sources():
             self._read_file(source)
+        # A dead worker never writes "done"; its last events may be read after its "down".
+        for source in self.down:
+            self.active.pop(source, None)
 
 
 def _watch(
@@ -371,6 +379,7 @@ def _watch(
         now = time.monotonic()
         stalled = progress.stalled(now, test_limit)
         if stalled is not None:
+            progress.current = stalled
             print(f"\n[TIMEOUT] pytest {stalled}", file=sys.stderr, flush=True)
             return 124
         if now >= end:
