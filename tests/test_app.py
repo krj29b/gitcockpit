@@ -1358,6 +1358,14 @@ def test_footer_and_toolbars_fit_active_tab(repo: Path) -> None:
                         assert pane.region.contains_region(button.region), (width, button.id)
                         assert button.region.bottom <= table.region.y
                     if width == 120:
+                        await wait_until(
+                            f"footer keys ready on {name}",
+                            lambda: (
+                                bool(app.query("FooterKey.-command-palette"))
+                                and bool(app.query("FooterKey").exclude(".-command-palette"))
+                                and app.query_one("FooterKey.-command-palette").region.width > 0
+                            ),
+                        )
                         palette = app.query_one("FooterKey.-command-palette")
                         footer_keys = list(app.query("FooterKey").exclude(".-command-palette"))
                         assert footer_keys
