@@ -833,3 +833,97 @@ class BuildDistModal(CancellableModal[dict[str, object]]):
                 "check_artifacts": check_artifacts,
             }
         )
+
+
+class ReleaseHandoffModal(CancellableModal[dict[str, str]]):
+    """Choose a release/publish action (PyPI dry-run, GitHub Release upload, or PyPI publish)."""
+
+    CSS = """
+    ReleaseHandoffModal {
+        align: center middle;
+    }
+    #release-dialog {
+        width: 76;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #release-dialog Label {
+        margin-top: 1;
+        text-style: bold;
+    }
+    #release-buttons {
+        align: right middle;
+        height: 3;
+        margin-top: 1;
+    }
+    #release-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        default_tag: str = "",
+        output_dir: str = "dist",
+        gh_available: bool = False,
+        uv_available: bool = False,
+    ) -> None:
+        super().__init__()
+        self.default_tag = default_tag
+        self.output_dir = output_dir
+        self.gh_available = gh_available
+        self.uv_available = uv_available
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="release-dialog"):
+            yield Static("Release Upload & Publish Handoff")
+            yield Label("Release Tag (for GitHub Release upload)")
+            yield Input(value=self.default_tag, placeholder="v1.0.0", id="release-tag")
+            yield Label("Artifact Directory")
+            yield Input(value=self.output_dir, placeholder="dist", id="release-output-dir")
+            with Horizontal(id="release-buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button(
+                    "PyPI Dry-Run",
+                    variant="primary",
+                    id="release-pypi-dry",
+                    disabled=not self.uv_available,
+                )
+                yield Button(
+                    "GH Upload",
+                    variant="warning",
+                    id="release-gh-upload",
+                    disabled=not self.gh_available,
+                )
+                yield Button(
+                    "Publish PyPI",
+                    variant="error",
+                    id="release-pypi-live",
+                    disabled=not self.uv_available,
+                )
+
+    def on_mount(self) -> None:
+        self.query_one("#release-tag", Input).focus()
+
+    def _submit(self, mode: str) -> None:
+        tag = self.query_one("#release-tag", Input).value.strip()
+        output_dir = self.query_one("#release-output-dir", Input).value.strip() or "dist"
+        if mode == "gh_upload" and not tag:
+            self.notify("Enter a release tag for GitHub upload.", severity="error")
+            return
+        self.dismiss({"mode": mode, "tag": tag, "output_dir": output_dir})
+
+    @on(Button.Pressed, "#release-pypi-dry")
+    def handle_pypi_dry(self) -> None:
+        self._submit("pypi_dry")
+
+    @on(Button.Pressed, "#release-gh-upload")
+    def handle_gh_upload(self) -> None:
+        self._submit("gh_upload")
+
+    @on(Button.Pressed, "#release-pypi-live")
+    def handle_pypi_live(self) -> None:
+        self._submit("pypi_live")

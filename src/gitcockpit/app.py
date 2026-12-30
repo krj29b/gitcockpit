@@ -33,11 +33,14 @@ from textual.widgets import (
 )
 
 from .dist import (
+    build_gh_release_upload_command,
+    build_pypi_publish_command,
     clean_output_dir,
     collect_artifact_manifest,
     detect_dist_targets,
     detect_twine_check_command,
     format_artifact_manifest,
+    is_version_tag,
 )
 from .git import AsyncGitHelper, RepoContext, StatusEntry, StatusResult
 from .issues import IssueStoreError, LocalIssueStore
@@ -51,6 +54,7 @@ from .modals import (
     NewStashModal,
     NewTagModal,
     PushUpstreamModal,
+    ReleaseHandoffModal,
     RepoSwitcherModal,
     ResetModal,
     TodoScannerModal,
@@ -201,6 +205,7 @@ class GitRepoBrowserApp(App):
         Binding("ctrl+o", "switch_repo", "Switch Repo", show=False),
         Binding("ctrl+b", "open_build_dist", "Build Dist", show=False),
         Binding("ctrl+x", "cancel_build", "Cancel Build", show=False),
+        Binding("ctrl+u", "open_release_handoff", "Release / Publish", show=False),
         Binding("b", "new_branch", "New Branch", show=False),
         Binding("t", "new_tag", "New Tag", show=False),
         Binding("s", "stash_push", "Stash", show=False),
@@ -270,6 +275,7 @@ class GitRepoBrowserApp(App):
         self._notes_path: Path | None = None
         self._notes_loaded_path: Path | None = None
         self._last_status_snapshot: bytes | None = None
+        self._last_build_output_dir: str = "dist"
         self._tabs: TabbedContent | None = None
 
     def compose(self) -> ComposeResult:
@@ -315,6 +321,7 @@ class GitRepoBrowserApp(App):
                             yield Button("+ New (t)", id="btn-new-tag", variant="primary")
                             yield Button("Delete (d)", id="btn-delete-tag", variant="error")
                             yield Button("Push", id="btn-push-tag")
+                            yield Button("Release", id="btn-release-tag")
                         yield DataTable(id="tags-table", cursor_type="row")
                     with TabPane("Stashes", id="tab-stashes"):
                         with Toolbar():
@@ -1252,6 +1259,7 @@ class GitRepoBrowserApp(App):
         op: Callable[[], Awaitable[tuple[bool, str]]],
         *,
         success_msg: str | None = None,
+        on_success: Callable[[], object] | None = None,
     ) -> None:
         async with self._git_op_lock:
             ok, out = await op()
@@ -1261,6 +1269,8 @@ class GitRepoBrowserApp(App):
             else:
                 self.notify(f"{label} failed: {out}", severity="error")
             self.refresh_all_data()
+            if ok and on_success is not None and self.is_running:
+                on_success()
 
     def _on_tab(self, tab_id: str) -> bool:
         return self.query_one("#tabs", TabbedContent).active == tab_id
@@ -1408,9 +1418,28 @@ class GitRepoBrowserApp(App):
         def on_close(result: dict[str, str] | None) -> None:
             if result:
                 name, message = result["name"], result["message"]
-                self._git_op_worker(f"Tag {name}", lambda: self.git.create_tag(name, message))
+                prompt = (lambda: self._prompt_tag_build(name)) if is_version_tag(name) else None
+                self._git_op_worker(
+                    f"Tag {name}",
+                    lambda: self.git.create_tag(name, message),
+                    on_success=prompt,
+                )
 
         self.push_screen(NewTagModal(), on_close)
+
+    def _prompt_tag_build(self, tag_name: str) -> None:
+        def on_confirm(ok: bool | None) -> None:
+            if ok:
+                self.run_worker(self.action_open_build_dist())
+
+        self.push_screen(
+            ConfirmModal(
+                f"Build dist artifacts for '{tag_name}'?",
+                "Open the Dist Artifact Builder for this version tag?",
+                "Build",
+            ),
+            on_confirm,
+        )
 
     def _delete_tag(self) -> None:
         name = self.selected_tag
@@ -1466,6 +1495,10 @@ class GitRepoBrowserApp(App):
     @on(Button.Pressed, "#btn-push-tag")
     def btn_push_tag(self) -> None:
         self._push_tag()
+
+    @on(Button.Pressed, "#btn-release-tag")
+    def btn_release_tag(self) -> None:
+        self.action_open_release_handoff()
 
     def action_stage_all(self) -> None:
         if self._on_tab("tab-status") and self.repo_available and self.status_error is None:
@@ -2245,6 +2278,8 @@ class GitRepoBrowserApp(App):
         log.clear()
         if clean and output_dir and not await self._clean_build_dir(log, output_dir):
             return
+        if output_dir:
+            self._last_build_output_dir = output_dir
         log.write(Text(f"$ {format_command(cmd)}\n"))
         result = await self.build_coordinator.run(
             cmd,
@@ -2308,6 +2343,86 @@ class GitRepoBrowserApp(App):
         else:
             log.write(Text(f"\n[Artifact check FAILED (exit {check_res.returncode})]"))
             self.notify("Artifact check failed.", severity="error")
+
+    def action_open_release_handoff(self) -> None:
+        if not self.repo_available:
+            self.notify(
+                "Release handoff is unavailable outside a Git working tree.", severity="error"
+            )
+            return
+        default_tag = self.selected_tag or next(
+            (t["name"] for t in self.tags_cache if is_version_tag(t["name"])),
+            "",
+        )
+
+        def on_close(result: dict[str, str] | None) -> None:
+            if not result:
+                return
+            self._confirm_release_handoff(result["mode"], result["tag"], result["output_dir"])
+
+        self.push_screen(
+            ReleaseHandoffModal(
+                default_tag=default_tag,
+                output_dir=self._last_build_output_dir,
+                gh_available=shutil.which("gh") is not None,
+                uv_available=shutil.which("uv") is not None,
+            ),
+            on_close,
+        )
+
+    def _confirm_release_handoff(self, mode: str, tag: str, output_dir: str) -> None:
+        if mode == "pypi_dry":
+            self._run_release_worker(mode, tag, output_dir)
+            return
+        if mode == "gh_upload":
+            title = f"Upload artifacts to GitHub Release '{tag}'?"
+            detail = f"Runs `gh release upload {tag}` with files from '{output_dir}'."
+            label = "Upload"
+        else:
+            title = "Publish artifacts to PyPI?"
+            detail = (
+                f"Runs `uv publish` with distributions from '{output_dir}'. This cannot be undone."
+            )
+            label = "Publish"
+
+        def on_confirm(ok: bool | None) -> None:
+            if ok:
+                self._run_release_worker(mode, tag, output_dir)
+
+        self.push_screen(ConfirmModal(title, detail, label), on_confirm)
+
+    @work(exclusive=True, group="build")
+    async def _run_release_worker(self, mode: str, tag: str, output_dir: str) -> None:
+        artifacts = await asyncio.to_thread(
+            collect_artifact_manifest, self.git.repo_path, output_dir
+        )
+        if mode == "gh_upload":
+            cmd = build_gh_release_upload_command(tag, artifacts)
+        else:
+            cmd = build_pypi_publish_command(artifacts, dry_run=mode == "pypi_dry")
+        if cmd is None:
+            self.notify(
+                f"No eligible artifacts in '{output_dir}' or required CLI tool is missing.",
+                severity="warning",
+            )
+            return
+        log = self.query_one("#detail-view", RichLog)
+        log.clear()
+        log.write(Text(f"$ {format_command(cmd)}\n"))
+        result = await self.build_coordinator.run(
+            cmd,
+            self.git.repo_path,
+            on_line=lambda line: log.write(Text(line)),
+        )
+        if result.error:
+            log.write(Text(f"\n[Release action failed: {result.error}]"))
+            self.notify(f"Release action failed: {result.error}", severity="error")
+        elif result.returncode == 0:
+            log.write(Text("\n[Release action succeeded]"))
+            self.notify("Release action succeeded.")
+        else:
+            log.write(Text(f"\n[Release action failed (exit {result.returncode})]"))
+            self.notify(f"Release action failed (exit {result.returncode}).", severity="error")
 
     @on(Button.Pressed, "#btn-sync-gh")
     @work(exclusive=True)

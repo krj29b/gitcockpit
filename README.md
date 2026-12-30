@@ -96,6 +96,7 @@ Uppercase shortcuts use **Shift**. In particular, **c** changes a local issue's 
 | `Shift+Y` | Copy active item (commit hash, branch, file path, PR/issue `#id`) to clipboard |
 | `Ctrl+O` | Open multi-repo switcher (recent repositories or path) |
 | `Ctrl+B` / `Ctrl+X` | Open dist artifact builder modal / cancel running build |
+| `Ctrl+U` | Open release upload & PyPI publish handoff modal |
 | `q` | Quit |
 
 Pull runs `git pull` directly. Push runs `git push` directly; if a branch has no upstream yet, GitCockpit prompts you to choose a remote and confirm setting upstream tracking (`git push -u <remote> <branch>`) before retrying. The branch deletion dialog also offers force deletion, which can remove a branch with unmerged commits.

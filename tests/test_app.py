@@ -19,6 +19,7 @@ from gitcockpit.modals import (
     NewStashModal,
     NewTagModal,
     PushUpstreamModal,
+    ReleaseHandoffModal,
     RepoSwitcherModal,
     ResetModal,
     TodoScannerModal,
@@ -471,6 +472,10 @@ def test_tag_create_and_delete_flow(repo: Path) -> None:
             await _settle(pilot)
             await wait_until("tag created", lambda: bool(app.tags_cache))
             assert [t["name"] for t in app.tags_cache] == ["v1"]
+            # Version tag offers a build prompt; dismiss it to continue tag deletion flow.
+            if isinstance(app.screen, ConfirmModal):
+                await pilot.press("escape")
+                await pilot.pause()
 
             app.query_one("#tabs", TabbedContent).active = "tab-tags"
             await pilot.pause()
@@ -1727,6 +1732,79 @@ def test_build_dist_twine_check(repo: Path, monkeypatch: pytest.MonkeyPatch) -> 
             assert "wheel entries: demo/" in rendered
             assert "Checking dist: PASSED" in rendered
             assert "[Artifact check PASSED]" in rendered
+
+    asyncio.run(scenario())
+
+
+def test_version_tag_prompts_build_dist(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            await pilot.press("t")
+            await wait_until("tag modal", lambda: isinstance(app.screen, NewTagModal))
+            app.screen.query_one("#tag-name", Input).value = "v0.4.0"
+            await pilot.click("#create-tag")
+            await wait_until("build prompt", lambda: isinstance(app.screen, ConfirmModal))
+            await _click_confirm(pilot)
+            await wait_until("build modal opened", lambda: isinstance(app.screen, BuildDistModal))
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(scenario())
+
+
+def test_release_handoff_dry_run_and_confirmed_upload(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from textual.widgets import RichLog
+
+    import gitcockpit.app as app_module
+
+    dist_dir = repo / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "demo-0.1.0-py3-none-any.whl").write_bytes(b"wheel")
+
+    monkeypatch.setattr(app_module.shutil, "which", lambda _name: "/usr/bin/tool")
+    monkeypatch.setattr(
+        app_module,
+        "build_pypi_publish_command",
+        lambda _artifacts, *, dry_run=True: [
+            sys.executable,
+            "-c",
+            f"print('PYPI_DRY={dry_run}')",
+        ],
+    )
+    monkeypatch.setattr(
+        app_module,
+        "build_gh_release_upload_command",
+        lambda tag, _artifacts: [sys.executable, "-c", f"print('GH_UPLOAD={tag}')"],
+    )
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            # PyPI dry-run runs directly without destructive confirmation.
+            await pilot.press("ctrl+u")
+            await wait_until("release modal", lambda: isinstance(app.screen, ReleaseHandoffModal))
+            await pilot.click("#release-pypi-dry")
+            await _settle(pilot)
+            rendered = "\n".join(line.text for line in app.query_one("#detail-view", RichLog).lines)
+            assert "PYPI_DRY=True" in rendered
+            assert "[Release action succeeded]" in rendered
+
+            # GitHub Release upload requires explicit confirmation.
+            await pilot.press("ctrl+u")
+            await wait_until("release modal", lambda: isinstance(app.screen, ReleaseHandoffModal))
+            app.screen.query_one("#release-tag", Input).value = "v0.4.0"
+            await pilot.click("#release-gh-upload")
+            await wait_until("confirm upload", lambda: isinstance(app.screen, ConfirmModal))
+            await _click_confirm(pilot)
+            await _settle(pilot)
+            rendered = "\n".join(line.text for line in app.query_one("#detail-view", RichLog).lines)
+            assert "GH_UPLOAD=v0.4.0" in rendered
+            assert "[Release action succeeded]" in rendered
 
     asyncio.run(scenario())
 

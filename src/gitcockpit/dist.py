@@ -16,6 +16,7 @@ from .tasks import MAX_MANIFEST_BYTES
 _DIST_TARGETS_FILENAME = "dist_targets.json"
 _MAKE_TARGET_RE = re.compile(r"^(dist|build)\s*:(?!=)", re.MULTILINE)
 _JUST_RECIPE_RE = re.compile(r"^(dist|build)(?:\s+[^:=]*)?:", re.MULTILINE)
+_VERSION_TAG_RE = re.compile(r"^v\d+")
 
 
 def _read_bounded(path: Path, max_bytes: int = MAX_MANIFEST_BYTES) -> str:
@@ -278,3 +279,40 @@ def detect_twine_check_command(artifacts: Sequence[Mapping[str, object]]) -> lis
     if shutil.which("uvx") is not None:
         return ["uvx", "twine", "check", *dist_paths]
     return None
+
+
+def is_version_tag(tag_name: str) -> bool:
+    """Return True when `tag_name` looks like a version release tag (e.g. `v1.0.0`, `v1`)."""
+    return bool(_VERSION_TAG_RE.match(tag_name.strip()))
+
+
+def build_gh_release_upload_command(
+    tag: str,
+    artifacts: Sequence[Mapping[str, object]],
+) -> list[str] | None:
+    """Build a `gh release upload <tag> <files...>` command if `gh` and artifacts exist."""
+    cleaned_tag = tag.strip()
+    paths = [str(a["path"]) for a in artifacts if a.get("path")]
+    if not cleaned_tag or not paths or shutil.which("gh") is None:
+        return None
+    return ["gh", "release", "upload", cleaned_tag, *paths]
+
+
+def build_pypi_publish_command(
+    artifacts: Sequence[Mapping[str, object]],
+    *,
+    dry_run: bool = True,
+) -> list[str] | None:
+    """Build a `uv publish [--dry-run] <files...>` command for Python distributions."""
+    dist_paths = [
+        str(a["path"])
+        for a in artifacts
+        if str(a.get("name", "")).endswith((".whl", ".tar.gz", ".zip")) and a.get("path")
+    ]
+    if not dist_paths or shutil.which("uv") is None:
+        return None
+    cmd = ["uv", "publish"]
+    if dry_run:
+        cmd.append("--dry-run")
+    cmd.extend(dist_paths)
+    return cmd

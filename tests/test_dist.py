@@ -8,12 +8,15 @@ from unittest.mock import patch
 import pytest
 
 from gitcockpit.dist import (
+    build_gh_release_upload_command,
+    build_pypi_publish_command,
     clean_output_dir,
     collect_artifact_manifest,
     detect_dist_targets,
     detect_twine_check_command,
     format_artifact_manifest,
     format_size,
+    is_version_tag,
     wheel_top_level_entries,
 )
 
@@ -145,3 +148,45 @@ def test_detect_twine_check_command(tmp_path: Path) -> None:
     with patch("gitcockpit.dist.shutil.which", return_value=None):
         assert detect_twine_check_command(artifacts) is None
     assert detect_twine_check_command([{"name": "notes.txt", "path": "notes.txt"}]) is None
+
+
+def test_is_version_tag() -> None:
+    assert is_version_tag("v1.0.0") is True
+    assert is_version_tag("v0.4.0-rc1") is True
+    assert is_version_tag("v1") is True
+    assert is_version_tag("release-1") is False
+    assert is_version_tag("vanilla") is False
+
+
+def test_release_commands(tmp_path: Path) -> None:
+    artifacts = [
+        {"name": "demo-0.1.0-py3-none-any.whl", "path": str(tmp_path / "demo.whl")},
+        {"name": "demo-0.1.0.tar.gz", "path": str(tmp_path / "demo.tar.gz")},
+    ]
+    with patch("gitcockpit.dist.shutil.which", return_value="/usr/bin/tool"):
+        assert build_gh_release_upload_command("v1.0.0", artifacts) == [
+            "gh",
+            "release",
+            "upload",
+            "v1.0.0",
+            str(tmp_path / "demo.whl"),
+            str(tmp_path / "demo.tar.gz"),
+        ]
+        assert build_pypi_publish_command(artifacts, dry_run=True) == [
+            "uv",
+            "publish",
+            "--dry-run",
+            str(tmp_path / "demo.whl"),
+            str(tmp_path / "demo.tar.gz"),
+        ]
+        assert build_pypi_publish_command(artifacts, dry_run=False) == [
+            "uv",
+            "publish",
+            str(tmp_path / "demo.whl"),
+            str(tmp_path / "demo.tar.gz"),
+        ]
+
+    with patch("gitcockpit.dist.shutil.which", return_value=None):
+        assert build_gh_release_upload_command("v1.0.0", artifacts) is None
+        assert build_pypi_publish_command(artifacts) is None
+    assert build_gh_release_upload_command("", artifacts) is None
