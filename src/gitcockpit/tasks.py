@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +17,7 @@ from .runner import (
     check_runner_available,
     read_stream_bounded,
     spawn_kwargs_for_process_group,
+    split_command_line,
     stop_and_drain,
 )
 
@@ -154,6 +156,8 @@ def detect_check_command(repo_path: str | Path) -> list[str] | None:
 
 def format_command(cmd: list[str]) -> str:
     """Format a command list cleanly for user disclosure and confirmation prompts."""
+    if os.name == "nt":
+        return subprocess.list2cmdline(cmd)
     return shlex.join(cmd)
 
 
@@ -161,7 +165,7 @@ def resolve_llm_command() -> list[str] | None:
     """Resolve optional LLM command from GIT_BROWSER_LLM_CMD or local ollama."""
     configured = os.environ.get("GIT_BROWSER_LLM_CMD", "").strip()
     if configured:
-        return shlex.split(configured)
+        return split_command_line(configured)
     if shutil.which("ollama"):
         return ["ollama", "run", "llama3.2"]
     return None

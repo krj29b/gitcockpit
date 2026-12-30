@@ -693,3 +693,59 @@ def test_fixture_copies_are_independent(repo, repo_template):
     assert not (repo_template / ".git" / "local_issues.json").exists()
     for name in (".git/index", ".git/config", "a.txt"):
         assert (repo / name).read_bytes() != (repo_template / name).read_bytes()
+
+
+def test_toggle_stage_unborn_head(tmp_path: Path) -> None:
+    from conftest import run_git
+
+    fresh = tmp_path / "unborn"
+    fresh.mkdir()
+    run_git(fresh, "init", "-b", "main")
+    (fresh / "init.txt").write_text("hello\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(fresh))
+        ok_stage, _ = await git.toggle_stage("??", "init.txt")
+        assert ok_stage
+        files = await git.get_status_files()
+        assert files[0]["status"] == "A "
+
+        ok_unstage, msg = await git.toggle_stage("A ", "init.txt")
+        assert ok_unstage, msg
+        files_after = await git.get_status_files()
+        assert files_after[0]["status"] == "??"
+
+    asyncio.run(scenario())
+
+
+def test_push_tag_custom_remote(repo: Path, tmp_path: Path) -> None:
+    from conftest import run_git
+
+    bare = tmp_path / "upstream.git"
+    bare.mkdir()
+    run_git(bare, "init", "--bare")
+    run_git(repo, "remote", "add", "upstream", str(bare))
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(repo))
+        ok_tag, _ = await git.create_tag("v1.0.0", "release")
+        assert ok_tag
+        ok_push, msg = await git.push_tag("v1.0.0", remote="upstream")
+        assert ok_push, msg
+
+    asyncio.run(scenario())
+
+
+def test_missing_git_executable_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def missing_exec(*_args, **_kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", missing_exec)
+
+    async def scenario() -> None:
+        git = AsyncGitHelper(str(tmp_path))
+        ctx = await git.resolve_context()
+        assert not ctx.is_work_tree
+        assert "not found on PATH" in ctx.error
+
+    asyncio.run(scenario())

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shlex
 import shutil
 import subprocess
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -65,6 +64,7 @@ from .runner import (
     ProcessCoordinator,
     check_runner_available,
     read_file_preview,
+    split_command_line,
     truncate_preview_text,
 )
 from .tasks import (
@@ -1194,11 +1194,13 @@ class GitRepoBrowserApp(App):
             self.notify(msg, severity="information" if ok else "error")
             self.refresh_all_data()
 
-    def _initial_commit_draft(self) -> tuple[str, bool]:
+    def _initial_commit_draft(self) -> tuple[tuple[str, bool], bool]:
         if self._commit_draft != ("", False):
-            return self._commit_draft
+            return self._commit_draft, False
         issue_ref = extract_branch_issue_ref(self.current_branch)
-        return (f"\n\nRefs #{issue_ref}", False) if issue_ref is not None else ("", False)
+        if issue_ref is not None:
+            return (f"\n\nRefs #{issue_ref}", False), True
+        return ("", False), False
 
     async def action_open_commit(self) -> None:
         if not self.repo_available or self.status_error is not None:
@@ -1223,17 +1225,21 @@ class GitRepoBrowserApp(App):
 
             ai_drafter = _draft
 
+        draft, is_auto_prefill = self._initial_commit_draft()
         modal = CommitModal(
             last,
             ai_drafter=ai_drafter,
             ai_tool_label=ai_tool_label,
-            draft=self._initial_commit_draft(),
+            draft=draft,
             nothing_staged=not await self.git.has_staged_changes(),
         )
 
         def on_commit_close(result: tuple[str, bool] | None) -> None:
             if result is None:
-                self._commit_draft = (modal.cancelled_message, False)
+                if is_auto_prefill and modal.cancelled_message == draft[0]:
+                    self._commit_draft = ("", False)
+                else:
+                    self._commit_draft = (modal.cancelled_message, False)
                 return
             msg, amend = result
             # Kept until git accepts it, so a failing hook does not lose the message.
@@ -1453,12 +1459,39 @@ class GitRepoBrowserApp(App):
 
         self.push_screen(ConfirmModal(f"Delete tag '{name}'?", "", "Delete"), on_confirm)
 
-    def _push_tag(self) -> None:
+    @work(exclusive=True, group="git_ops")
+    async def _push_tag(self) -> None:
         name = self.selected_tag
         if not name:
             self.notify("Select a tag first.", severity="warning")
             return
-        self._git_op_worker(f"Push tag {name}", lambda: self.git.push_tag(name))
+        remotes = await self.git.get_remotes()
+        if not remotes:
+            self.notify("No git remotes configured.", severity="error")
+            return
+        if len(remotes) == 1:
+            remote = remotes[0]
+            self._git_op_worker(f"Push tag {name}", lambda: self.git.push_tag(name, remote=remote))
+            return
+
+        def on_selected(remote: str | None) -> None:
+            if remote:
+                self._git_op_worker(
+                    f"Push tag {name}", lambda: self.git.push_tag(name, remote=remote)
+                )
+            else:
+                self.notify("Tag push cancelled.")
+
+        self.push_screen(
+            PushUpstreamModal(
+                name,
+                remotes,
+                heading=f"Push tag '{name}'",
+                prompt=f"Select a remote to push tag '{name}' (git push <remote> {name}):",
+                confirm_label="Push Tag",
+            ),
+            on_selected,
+        )
 
     @on(Button.Pressed, "#btn-load-more")
     def btn_load_more(self) -> None:
@@ -1894,28 +1927,31 @@ class GitRepoBrowserApp(App):
         entry = self._current_status_entry()
         if entry is None or not entry.actionable or entry.is_dir:
             return None
-        path = Path(self.git.repo_path) / entry.path
-        return (path, None) if path.is_file() else None
+        return Path(self.git.repo_path) / entry.path, None
 
     def _resolve_editor_target(self) -> tuple[Path, int | None] | None:
-        if self._on_tab("tab-files") and self.selected_file and self.selected_file.is_file():
+        if self._on_tab("tab-files") and self.selected_file is not None:
             return self.selected_file, None
         if self._on_tab("tab-status"):
             return self._resolve_status_editor_target()
         if self._on_tab("tab-search") and self.selected_search_hit:
             rel_path, line_num = self.selected_search_hit
-            path = Path(self.git.repo_path) / rel_path
-            return (path, line_num) if path.is_file() else None
+            return Path(self.git.repo_path) / rel_path, line_num
         return None
 
-    def _open_in_editor(self) -> None:
+    @work(exclusive=True, group="editor")
+    async def _open_in_editor(self) -> None:
         target = self._resolve_editor_target()
-        if target is None:
+        if target is None or not await asyncio.to_thread(target[0].is_file):
             self.notify("Select a file first.", severity="warning")
             return
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
-        parts = shlex.split(editor)
-        if not parts or shutil.which(parts[0]) is None:
+        try:
+            parts = split_command_line(editor)
+        except ValueError as exc:
+            self.notify(f"Invalid editor command '{editor}': {exc}", severity="error")
+            return
+        if not parts or check_runner_available(parts) is not None:
             self.notify(f"Editor '{editor}' not found.", severity="warning")
             return
         filepath, line_num = target
@@ -1923,9 +1959,12 @@ class GitRepoBrowserApp(App):
         if line_num is not None and Path(parts[0]).stem.lower() in {"vi", "vim", "nvim", "nano"}:
             cmd.append(f"+{line_num}")
         cmd.append(str(filepath))
+        self._run_interactive_editor(cmd)
+        self.refresh_all_data()
+
+    def _run_interactive_editor(self, cmd: list[str]) -> None:
         with self.suspend():
             subprocess.run(cmd, check=False)  # noqa: S603
-        self.refresh_all_data()
 
     @on(Button.Pressed, "#btn-scan-todos")
     @work(exclusive=True)
@@ -2175,38 +2214,64 @@ class GitRepoBrowserApp(App):
         ok, msg = await copy_text_to_clipboard(value, fallback=self.copy_to_clipboard)
         self.notify(msg, severity="information" if ok else "error")
 
-    def action_switch_repo(self) -> None:
-        repos = load_recent_repos(self.recent_repos_path)
-        current = str(Path(self.git.repo_path).resolve())
+    @work(exclusive=True, group="repo_switch")
+    async def action_switch_repo(self) -> None:
+        repos, current = await asyncio.to_thread(
+            lambda: (
+                load_recent_repos(self.recent_repos_path),
+                str(Path(self.git.repo_path).resolve()),
+            )
+        )
+        if not self.is_running:
+            return
         if current not in repos:
             repos = [current, *repos]
 
         def on_selected(target: str | None) -> None:
             if target:
-                self._switch_to_repo(target)
+                self._switch_to_repo_worker(target)
 
         self.push_screen(RepoSwitcherModal(repos, current_repo=current), on_selected)
 
-    def _switch_to_repo(self, repo_path: str) -> None:
-        target = Path(repo_path).expanduser()
-        if not target.is_dir():
+    @work(exclusive=True, group="repo_switch")
+    async def _switch_to_repo_worker(self, repo_path: str) -> None:
+        resolved_path = await asyncio.to_thread(self._resolve_repo_dir, repo_path)
+        if not self.is_running:
+            return
+        if resolved_path is None:
             self.notify(f"Directory not found: {repo_path}", severity="error")
             return
-        resolved = str(target.resolve())
+        await self.process_coordinator.cancel()
+        await self.build_coordinator.cancel()
+        resolved = str(resolved_path)
         self.git = AsyncGitHelper(resolved)
         self.issue_store = LocalIssueStore(resolved)
+        self._reset_repo_ui_state()
+        self._sync_files_tree_root(resolved_path)
+        self.refresh_all_data()
+        self.notify(f"Switched repository to {resolved_path.name}.")
+
+    @staticmethod
+    def _resolve_repo_dir(repo_path: str) -> Path | None:
+        target = Path(repo_path).expanduser()
+        return target.resolve() if target.is_dir() else None
+
+    def _reset_repo_ui_state(self) -> None:
         self.commits_cache = []
         self.gh_issues = []
         self.prs_cache = []
         self.selected_pr_number = None
+        self.selected_file = None
         self.search_hits = []
         self.selected_search_hit = None
         self._commit_draft = ("", False)
         self._notes_loaded_path = None
         self._last_status_snapshot = None
-        self._sync_files_tree_root(target.resolve())
-        self.refresh_all_data()
-        self.notify(f"Switched repository to {target.resolve().name}.")
+        self._last_build_output_dir = "dist"
+        self._prompted_legacy_paths.clear()
+        self.query_one("#repo-search-input", Input).value = ""
+        self.query_one("#repo-search-table", DataTable).clear()
+        self.query_one("#detail-view", RichLog).clear()
 
     @work(exclusive=True, group="watch")
     async def _poll_status_if_changed(self) -> None:

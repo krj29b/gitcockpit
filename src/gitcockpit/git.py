@@ -142,6 +142,8 @@ class AsyncGitHelper:
                 env={**os.environ, **GIT_ENV},
                 **spawn_kwargs_for_process_group(),  # type: ignore[arg-type]
             )
+        except FileNotFoundError:
+            return False, b"", b"Git executable ('git') not found on PATH.", False
         except Exception as exc:
             return False, b"", str(exc).encode("utf-8", errors="replace"), False
 
@@ -514,9 +516,9 @@ class AsyncGitHelper:
         async with self._write_lock:
             return await self.run_git("tag", "-d", name)
 
-    async def push_tag(self, name: str) -> tuple[bool, str]:
+    async def push_tag(self, name: str, remote: str = "origin") -> tuple[bool, str]:
         async with self._write_lock:
-            return await self.run_git("push", "origin", name)
+            return await self.run_git("push", remote, name)
 
     async def show_tag(self, name: str) -> str:
         ok, out, truncated = await self.run_git_bounded_text("show", name)
@@ -778,7 +780,10 @@ class AsyncGitHelper:
             index_state = status_code[0] if status_code else " "
             if index_state not in (" ", "?"):
                 paths = [orig_path, filepath] if orig_path else [filepath]
-                ok, out = await self.run_git_literal("restore", "--staged", "--", *paths)
+                if not await self.get_head_hash():
+                    ok, out = await self.run_git_literal("rm", "--cached", "--", *paths)
+                else:
+                    ok, out = await self.run_git_literal("restore", "--staged", "--", *paths)
                 return ok, f"Unstaged {filepath}" if ok else out
             ok, out = await self.run_git_literal("add", "--", filepath)
             return ok, f"Staged {filepath}" if ok else out

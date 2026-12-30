@@ -188,7 +188,7 @@ class LocalIssueStore:
             raise
 
     def load(self) -> list[dict]:
-        with self._lock:
+        with self._transaction():
             return self._load_unlocked()
 
     @contextmanager

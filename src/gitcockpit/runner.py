@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -206,6 +207,22 @@ async def stop_and_drain(proc: asyncio.subprocess.Process) -> None:
         read_stream_bounded(proc.stdout, 0),
         read_stream_bounded(proc.stderr, 0),
     )
+
+
+def split_command_line(raw: str, *, windows: bool | None = None) -> list[str]:
+    """Split a command string into argv, preserving Windows backslashes."""
+    is_win = (os.name == "nt") if windows is None else windows
+    if not is_win:
+        return shlex.split(raw, posix=True)
+    tokens: list[str] = []
+    for token in shlex.split(raw, posix=False):
+        if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+            tokens.append(token[1:-1].replace('\\"', '"'))
+        elif len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+            tokens.append(token[1:-1])
+        else:
+            tokens.append(token)
+    return tokens
 
 
 def check_runner_available(cmd: list[str]) -> str | None:

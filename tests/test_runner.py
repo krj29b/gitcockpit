@@ -112,3 +112,22 @@ def test_long_task_lines_and_output_overflow(tmp_path: Path) -> None:
             assert not coord.is_running
 
     asyncio.run(scenario())
+
+
+def test_split_command_line_windows_and_posix() -> None:
+    from gitcockpit.runner import split_command_line
+
+    assert split_command_line(r"C:\Tools\editor.exe --wait", windows=True) == [
+        r"C:\Tools\editor.exe",
+        "--wait",
+    ]
+    assert split_command_line(r'"C:\Program Files\app.exe" -c "print(\'hi\')"', windows=True) == [
+        r"C:\Program Files\app.exe",
+        "-c",
+        r"print(\'hi\')",
+    ]
+    assert split_command_line("/usr/bin/vim '+10' 'my file.py'", windows=False) == [
+        "/usr/bin/vim",
+        "+10",
+        "my file.py",
+    ]

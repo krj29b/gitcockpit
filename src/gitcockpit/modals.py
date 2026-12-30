@@ -1,6 +1,5 @@
 """Modal dialogs: branch create/delete, commit, new issue, dist build."""
 
-import shlex
 from collections.abc import Awaitable, Callable
 
 from textual import on, work
@@ -10,7 +9,8 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, Select, Static, TextArea
 
-from .tasks import MAX_AI_DIFF_CHARS
+from .runner import split_command_line
+from .tasks import MAX_AI_DIFF_CHARS, format_command
 
 
 class CancellableModal[ResultT](ModalScreen[ResultT | None]):
@@ -582,9 +582,22 @@ class PushUpstreamModal(CancellableModal[str]):
     }
     """
 
-    def __init__(self, branch: str, remotes: list[str]) -> None:
+    def __init__(
+        self,
+        branch: str,
+        remotes: list[str],
+        *,
+        heading: str | None = None,
+        prompt: str | None = None,
+        confirm_label: str = "Push & Set Upstream",
+    ) -> None:
         super().__init__()
         self.branch = branch
+        self.heading = heading or f"No upstream configured for '{branch}'"
+        self.prompt = (
+            prompt or f"Select a remote to push and set tracking (git push -u <remote> {branch}):"
+        )
+        self.confirm_label = confirm_label
         ordered = (
             ["origin", *(r for r in remotes if r != "origin")]
             if "origin" in remotes
@@ -594,14 +607,12 @@ class PushUpstreamModal(CancellableModal[str]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="push-upstream-dialog"):
-            yield Static(f"No upstream configured for '{self.branch}'")
-            yield Static(
-                f"Select a remote to push and set tracking (git push -u <remote> {self.branch}):"
-            )
+            yield Static(self.heading)
+            yield Static(self.prompt)
             yield DataTable(id="remote-table", cursor_type="row")
             with Horizontal(id="push-upstream-buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
-                yield Button("Push & Set Upstream", variant="primary", id="confirm-push")
+                yield Button(self.confirm_label, variant="primary", id="confirm-push")
 
     def on_mount(self) -> None:
         tbl = self.query_one("#remote-table", DataTable)
@@ -763,7 +774,7 @@ class BuildDistModal(CancellableModal[dict[str, object]]):
     def _target_command_str(self, target: dict[str, object]) -> str:
         raw_cmd = target.get("command")
         if isinstance(raw_cmd, list):
-            return shlex.join(str(part) for part in raw_cmd)
+            return format_command([str(part) for part in raw_cmd])
         return ""
 
     def compose(self) -> ComposeResult:
@@ -815,7 +826,7 @@ class BuildDistModal(CancellableModal[dict[str, object]]):
             return
         raw_cmd = self.query_one("#build-cmd", Input).value.strip()
         try:
-            cmd = shlex.split(raw_cmd)
+            cmd = split_command_line(raw_cmd)
         except ValueError as exc:
             self.notify(f"Invalid build command: {exc}", severity="error")
             return

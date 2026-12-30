@@ -68,6 +68,8 @@ async def _settle(pilot, name="") -> None:
         "watch",
         "build",
         "build_cancel",
+        "editor",
+        "repo_switch",
     }
     await pilot.pause()
 
@@ -1638,10 +1640,11 @@ def test_live_working_tree_watcher(repo: Path) -> None:
 
 
 def test_build_dist_dirty_guard_and_streaming(repo: Path) -> None:
-    import shlex
     import sys
 
     from textual.widgets import RichLog
+
+    from gitcockpit.tasks import format_command
 
     dist_dir = repo / "dist"
     dist_dir.mkdir()
@@ -1655,7 +1658,7 @@ def test_build_dist_dirty_guard_and_streaming(repo: Path) -> None:
         "Path('dist/artifact.txt').write_text('built', encoding='utf-8'); "
         "print('step-2', flush=True)"
     )
-    cmd_str = shlex.join([sys.executable, "-c", script])
+    cmd_str = format_command([sys.executable, "-c", script])
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
@@ -1689,12 +1692,12 @@ def test_build_dist_dirty_guard_and_streaming(repo: Path) -> None:
 
 
 def test_build_dist_twine_check(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import shlex
     import sys
 
     from textual.widgets import RichLog
 
     import gitcockpit.app as app_module
+    from gitcockpit.tasks import format_command
 
     script = (
         "import zipfile; from pathlib import Path; "
@@ -1702,7 +1705,7 @@ def test_build_dist_twine_check(repo: Path, monkeypatch: pytest.MonkeyPatch) -> 
         "zf = zipfile.ZipFile('dist/demo-0.1.0-py3-none-any.whl', 'w'); "
         "zf.writestr('demo/__init__.py', ''); zf.close()"
     )
-    cmd_str = shlex.join([sys.executable, "-c", script])
+    cmd_str = format_command([sys.executable, "-c", script])
     monkeypatch.setattr(
         app_module,
         "detect_twine_check_command",
@@ -1809,14 +1812,43 @@ def test_release_handoff_dry_run_and_confirmed_upload(
     asyncio.run(scenario())
 
 
+def test_issue_branch_prefill_does_not_leak_on_cancel(repo: Path) -> None:
+    from conftest import run_git
+
+    run_git(repo, "switch", "-c", "issue-9-demo")
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            await pilot.press("C")
+            await wait_until("commit modal", lambda: isinstance(app.screen, CommitModal))
+            assert "Refs #9" in app.screen.query_one("#commit-msg", TextArea).text
+            await pilot.press("escape")
+            await pilot.pause()
+
+            await app.git.switch_branch("main")
+            app.refresh_all_data()
+            await _settle(pilot)
+            assert app.current_branch == "main"
+
+            await pilot.press("C")
+            await wait_until("commit modal on main", lambda: isinstance(app.screen, CommitModal))
+            assert app.screen.query_one("#commit-msg", TextArea).text == ""
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(scenario())
+
+
 def test_build_dist_cancellation(repo: Path) -> None:
-    import shlex
     import sys
 
     from textual.widgets import RichLog
 
+    from gitcockpit.tasks import format_command
+
     script = "import time; print('BUILD_READY', flush=True); time.sleep(30)"
-    cmd_str = shlex.join([sys.executable, "-c", script])
+    cmd_str = format_command([sys.executable, "-c", script])
 
     async def scenario() -> None:
         app = GitRepoBrowserApp(str(repo))
