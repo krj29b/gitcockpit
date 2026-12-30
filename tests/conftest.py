@@ -48,6 +48,11 @@ def git_identity():
         yield
 
 
+@pytest.fixture(autouse=True)
+def isolate_recent_repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITCOCKPIT_REPOS_FILE", str(tmp_path / "recent_repos.json"))
+
+
 def _isolate_git(monkeypatch):
     for key in list(os.environ):
         if key.startswith("GIT_") and key != "GIT_EXEC_PATH":

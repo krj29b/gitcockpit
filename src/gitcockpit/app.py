@@ -29,6 +29,7 @@ from textual.widgets import (
     Static,
     TabbedContent,
     TabPane,
+    TextArea,
 )
 
 from .git import AsyncGitHelper, RepoContext, StatusEntry, StatusResult
@@ -42,6 +43,7 @@ from .modals import (
     NewStashModal,
     NewTagModal,
     PushUpstreamModal,
+    RepoSwitcherModal,
     ResetModal,
     TodoScannerModal,
 )
@@ -61,6 +63,18 @@ from .tasks import (
     resolve_llm_command,
 )
 from .widgets import Toolbar
+from .workspace import (
+    copy_text_to_clipboard,
+    extract_branch_issue_ref,
+    format_pr_detail,
+    load_recent_repos,
+    load_repo_notes,
+    notes_path_for,
+    parse_gh_prs,
+    record_recent_repo,
+    save_repo_notes,
+    slugify_issue_branch,
+)
 
 HIDDEN_DIRS = frozenset(
     {".git", "__pycache__", ".venv", "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
@@ -80,11 +94,12 @@ TAB_ACTIONS: dict[str, frozenset[str]] = {
     "delete_branch": frozenset({"tab-branches", "tab-tags"}),
     "git_fetch": frozenset({"tab-branches"}),
     "merge_branch": frozenset({"tab-branches"}),
-    "rebase_branch": frozenset({"tab-branches"}),
+    "rebase_branch": frozenset({"tab-branches", "tab-issues"}),
     "cycle_file_mode": frozenset({"tab-files"}),
     "edit_issue": frozenset({"tab-files", "tab-status", "tab-search", "tab-issues"}),
     "toggle_issue_state": frozenset({"tab-issues"}),
-    "open_gh_issue": frozenset({"tab-issues"}),
+    "open_gh_issue": frozenset({"tab-issues", "tab-prs"}),
+    "save_notes": frozenset({"tab-notes"}),
 }
 _STATUS_ACTION_BUTTONS = (
     "#btn-stage",
@@ -137,6 +152,9 @@ class GitRepoBrowserApp(App):
     DataTable, DirectoryTree {
         height: 1fr;
     }
+    #notes-editor {
+        height: 1fr;
+    }
     #detail-view {
         height: 1fr;
         border: solid $surface-lighten-1;
@@ -164,12 +182,15 @@ class GitRepoBrowserApp(App):
         Binding("e", "edit_issue", "Edit"),
         Binding("c", "toggle_issue_state", "Close/Reopen"),
         Binding("o", "open_gh_issue", "Open in Browser"),
+        Binding("ctrl+s", "save_notes", "Save Notes"),
         Binding("C", "open_commit", "Commit"),
         Binding("p", "git_pull", "Pull"),
         Binding("P", "git_push", "Push"),
         Binding("/", "focus_search", "Search"),
         Binding("r", "refresh_all", "Refresh"),
         Binding("q", "quit", "Quit"),
+        Binding("Y", "copy_active_item", "Copy", show=False),
+        Binding("ctrl+o", "switch_repo", "Switch Repo", show=False),
         Binding("b", "new_branch", "New Branch", show=False),
         Binding("t", "new_tag", "New Tag", show=False),
         Binding("s", "stash_push", "Stash", show=False),
@@ -179,13 +200,21 @@ class GitRepoBrowserApp(App):
     ]
 
     def __init__(
-        self, repo_path: str = ".", enable_issues: bool = True, commit_limit: int = 100
+        self,
+        repo_path: str = ".",
+        enable_issues: bool = True,
+        commit_limit: int = 100,
+        *,
+        watch_interval: float = 0.0,
+        recent_repos_path: Path | None = None,
     ) -> None:
         super().__init__()
         self.git = AsyncGitHelper(repo_path)
         self.issue_store = LocalIssueStore(repo_path)
         self.issues_enabled = enable_issues
         self.commit_limit = commit_limit
+        self.watch_interval = max(0.0, watch_interval)
+        self.recent_repos_path = recent_repos_path
 
         self.repo_available: bool = False
         self.status_error: str | None = None
@@ -213,6 +242,8 @@ class GitRepoBrowserApp(App):
         self.issues_load_error: str | None = None
         self.selected_issue_id: int | None = None
         self.selected_gh_issue_id: int | None = None
+        self.prs_cache: list[dict[str, object]] = []
+        self.selected_pr_number: int | None = None
         self.search_hits: list[tuple[str, int, str]] = []
         self.selected_search_hit: tuple[str, int] | None = None
         self.tasks_cache: list[dict[str, object]] = []
@@ -225,6 +256,9 @@ class GitRepoBrowserApp(App):
         self._issue_op_lock = asyncio.Lock()
         self._checks_generation = 0
         self._commit_draft: tuple[str, bool] = ("", False)
+        self._notes_path: Path | None = None
+        self._notes_loaded_path: Path | None = None
+        self._last_status_snapshot: bytes | None = None
         self._tabs: TabbedContent | None = None
 
     def compose(self) -> ComposeResult:
@@ -291,16 +325,26 @@ class GitRepoBrowserApp(App):
                             yield Button("Run (Enter)", id="btn-run-task", variant="primary")
                             yield Button("Cancel", id="btn-cancel-task", variant="error")
                         yield DataTable(id="tasks-table", cursor_type="row")
+                    with TabPane("PRs", id="tab-prs"):
+                        with Toolbar():
+                            yield Button("Refresh PRs", id="btn-refresh-prs", variant="primary")
+                            yield Button("Open (o)", id="btn-open-pr")
+                        yield DataTable(id="prs-table", cursor_type="row")
                     with TabPane("Issues", id="tab-issues"):
                         with Toolbar():
                             yield Button("+ New (n)", id="btn-new-issue", variant="primary")
                             yield Button("Edit (e)", id="btn-edit-issue")
                             yield Button("Delete (x)", id="btn-delete-issue", variant="error")
                             yield Button("Toggle Open/Closed", id="btn-toggle-issue")
+                            yield Button("Create Branch (B)", id="btn-issue-branch")
                             yield Button("Open (o)", id="btn-open-issue")
                             yield Button("Scan TODOs", id="btn-scan-todos")
                             yield Button("Sync GitHub (gh)", id="btn-sync-gh")
                         yield DataTable(id="issues-table", cursor_type="row")
+                    with TabPane("Notes", id="tab-notes"):
+                        with Toolbar():
+                            yield Button("Save (Ctrl+S)", id="btn-save-notes", variant="primary")
+                        yield TextArea("", id="notes-editor")
             with Vertical(id="right-pane"):
                 yield RichLog(id="detail-view", wrap=False, highlight=True, markup=False)
         yield Footer(compact=True)
@@ -312,8 +356,11 @@ class GitRepoBrowserApp(App):
         self._tabs = self.query_one("#tabs", TabbedContent)
         self._setup_tables()
         self._apply_issue_tab_visibility()
+        self._apply_pr_tab_visibility()
         self.refresh_all_data()
         self._load_themes()
+        if self.watch_interval > 0:
+            self.set_interval(self.watch_interval, self._poll_status_if_changed)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         allowed = TAB_ACTIONS.get(action)
@@ -338,6 +385,7 @@ class GitRepoBrowserApp(App):
         self.query_one("#tags-table", DataTable).add_columns("Tag", "Commit", "Date", "Subject")
         self.query_one("#repo-search-table", DataTable).add_columns("File", "Line", "Match")
         self.query_one("#tasks-table", DataTable).add_columns("Source", "Task", "Command")
+        self.query_one("#prs-table", DataTable).add_columns("#", "Branch", "Checks", "Title")
         self.query_one("#issues-table", DataTable).add_columns(
             "ID", "Status", "Label", "Source", "Title"
         )
@@ -348,6 +396,13 @@ class GitRepoBrowserApp(App):
             tabs.show_tab("tab-issues")
         else:
             tabs.hide_tab("tab-issues")
+
+    def _apply_pr_tab_visibility(self) -> None:
+        tabs = self.query_one("#tabs", TabbedContent)
+        if shutil.which("gh") is not None:
+            tabs.show_tab("tab-prs")
+        else:
+            tabs.hide_tab("tab-prs")
 
     def _show_detail(
         self,
@@ -385,7 +440,9 @@ class GitRepoBrowserApp(App):
             "tab-files": "#files-tree",
             "tab-search": "#repo-search-input",
             "tab-tasks": "#tasks-table",
+            "tab-prs": "#prs-table",
             "tab-issues": "#issues-table",
+            "tab-notes": "#notes-editor",
         }
         selector = target_map.get(active)
         if selector:
@@ -483,6 +540,27 @@ class GitRepoBrowserApp(App):
             return self.selected_gh_issue_id
         return None
 
+    def _current_selected_issue(self) -> dict | None:
+        local_id = self._current_local_issue_id()
+        if local_id is not None:
+            return next(
+                (i for i in self.issues_cache if i["source"] == "local" and i["id"] == local_id),
+                None,
+            )
+        gh_id = self._current_gh_issue_id()
+        if gh_id is not None:
+            return next(
+                (i for i in self.issues_cache if i["source"] == "github" and i["id"] == gh_id),
+                None,
+            )
+        return None
+
+    def _current_pr_number(self) -> int | None:
+        visible = self._visible_row_key("#prs-table")
+        if self.selected_pr_number is not None and visible == str(self.selected_pr_number):
+            return self.selected_pr_number
+        return None
+
     def _set_status_actions_enabled(self, enabled: bool) -> None:
         for selector in _STATUS_ACTION_BUTTONS:
             self.query_one(selector, Button).disabled = not enabled
@@ -508,6 +586,7 @@ class GitRepoBrowserApp(App):
             self.search_query = ""
             self._render_commits()
             self._render_branches()
+            self._render_prs()
             self._render_issues()
             self._focus_active_tab_widget()
 
@@ -516,6 +595,7 @@ class GitRepoBrowserApp(App):
         self.search_query = event.value.strip().lower()
         self._render_commits()
         self._render_branches()
+        self._render_prs()
         self._render_issues()
 
     @on(Input.Submitted, "#search-input")
@@ -542,8 +622,13 @@ class GitRepoBrowserApp(App):
         self.stashes_cache = []
         self.tags_cache = []
         self.tasks_cache = []
+        self.prs_cache = []
+        self.selected_pr_number = None
         self.local_issues_cache = []
         self.issues_load_error = diagnostic
+        self._notes_path = None
+        self._notes_loaded_path = None
+        self._last_status_snapshot = None
         self.query_one("#top-bar", Static).update(diagnostic)
         self._render_commits()
         self._render_status(StatusResult(ok=False, entries=[], error=diagnostic))
@@ -551,6 +636,7 @@ class GitRepoBrowserApp(App):
         self._render_stashes()
         self._render_tags()
         self._render_tasks()
+        self._render_prs()
         self._render_issues()
         self._invalidate_checks_badge()
 
@@ -648,13 +734,31 @@ class GitRepoBrowserApp(App):
         self.tasks_cache = tasks
         self.local_issues_cache = local_issues
         self.issues_load_error = issue_err
+        self._last_status_snapshot = status_result.raw if status_result.ok else None
+        self._notes_path = notes_path_for(ctx.git_dir)
 
         self._update_top_bar(repo_name, branch, branches)
         self._render_all_tabs(status_result)
         self._notify_refresh_warnings(task_warnings, issue_err)
+        await self._sync_workspace_metadata(ctx)
+
+    async def _sync_workspace_metadata(self, ctx: RepoContext) -> None:
+        if ctx.worktree_root is not None:
+            await asyncio.to_thread(self._record_recent_repo_safe, ctx.worktree_root)
+        if self._notes_path != self._notes_loaded_path:
+            notes_text = await asyncio.to_thread(load_repo_notes, self._notes_path)
+            if self.is_running:
+                self.query_one("#notes-editor", TextArea).text = notes_text
+                self._notes_loaded_path = self._notes_path
         legacy_paths = await asyncio.to_thread(self.issue_store.find_legacy_paths, ctx.launch_path)
         if self.is_running:
             self._maybe_prompt_legacy_migration(legacy_paths)
+
+    def _record_recent_repo_safe(self, worktree_root: Path) -> None:
+        try:
+            record_recent_repo(worktree_root, self.recent_repos_path)
+        except OSError:
+            return
 
     def _update_top_bar(self, repo_name: str, branch: str, branches: list[dict[str, str]]) -> None:
         issue_badge = "ON" if self.issues_enabled else "OFF"
@@ -677,6 +781,7 @@ class GitRepoBrowserApp(App):
         self._render_stashes()
         self._render_tags()
         self._render_tasks()
+        self._render_prs()
         self._render_issues()
 
     def _notify_refresh_warnings(self, task_warnings: list[str], issue_err: str | None) -> None:
@@ -766,6 +871,26 @@ class GitRepoBrowserApp(App):
             if not q or any(q in b[f].lower() for f in ("name", "hash", "subject"))
         ]
         self.selected_branch = self._refill_table("#branches-table", rows, self.selected_branch)
+
+    def _render_prs(self) -> None:
+        q = self.search_query
+        rows = [
+            (
+                str(pr["number"]),
+                (
+                    f"#{pr['number']}",
+                    str(pr["branch"]),
+                    str(pr["checks_summary"]),
+                    str(pr["title"]),
+                ),
+            )
+            for pr in self.prs_cache
+            if not q
+            or q in f"#{pr['number']} {pr['branch']} {pr['checks_summary']} {pr['title']}".lower()
+        ]
+        selected = None if self.selected_pr_number is None else str(self.selected_pr_number)
+        key = self._refill_table("#prs-table", rows, selected)
+        self.selected_pr_number = None if key is None else int(key)
 
     def _render_issues(self) -> None:
         self.issues_cache = self.local_issues_cache + self.gh_issues
@@ -880,6 +1005,17 @@ class GitRepoBrowserApp(App):
                 self._show_detail(preview.text, lexer=lexer)
             except Exception as exc:
                 self._show_detail(f"Could not read {path}:\n{exc}")
+
+    @on(DataTable.RowHighlighted, "#prs-table")
+    def on_pr_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if not event.row_key or not isinstance(event.row_key.value, str) or not event.row_key.value:
+            self.selected_pr_number = None
+            return
+        pr_num = int(event.row_key.value)
+        self.selected_pr_number = pr_num
+        pr = next((item for item in self.prs_cache if item["number"] == pr_num), None)
+        if pr is not None:
+            self._show_detail(format_pr_detail(pr))
 
     @on(DataTable.RowHighlighted, "#issues-table")
     def on_issue_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -1039,6 +1175,12 @@ class GitRepoBrowserApp(App):
             self.notify(msg, severity="information" if ok else "error")
             self.refresh_all_data()
 
+    def _initial_commit_draft(self) -> tuple[str, bool]:
+        if self._commit_draft != ("", False):
+            return self._commit_draft
+        issue_ref = extract_branch_issue_ref(self.current_branch)
+        return (f"\n\nRefs #{issue_ref}", False) if issue_ref is not None else ("", False)
+
     async def action_open_commit(self) -> None:
         if not self.repo_available or self.status_error is not None:
             self.notify(
@@ -1066,7 +1208,7 @@ class GitRepoBrowserApp(App):
             last,
             ai_drafter=ai_drafter,
             ai_tool_label=ai_tool_label,
-            draft=self._commit_draft,
+            draft=self._initial_commit_draft(),
             nothing_staged=not await self.git.has_staged_changes(),
         )
 
@@ -1223,7 +1365,29 @@ class GitRepoBrowserApp(App):
         self._confirm_branch_op("Merge")
 
     def action_rebase_branch(self) -> None:
+        if self._on_tab("tab-issues"):
+            self._create_branch_from_issue()
+            return
         self._confirm_branch_op("Rebase")
+
+    def _create_branch_from_issue(self) -> None:
+        if not self.repo_available:
+            return
+        issue = self._current_selected_issue()
+        if issue is None:
+            self.notify("Select an issue first.", severity="warning")
+            return
+        suggested = slugify_issue_branch(int(issue["id"]), str(issue["title"]))
+
+        def on_modal_close(branch_name: str | None) -> None:
+            if branch_name:
+                self._git_op_worker(
+                    f"Create branch {branch_name}",
+                    lambda: self.git.create_branch(branch_name),
+                    success_msg=f"Created and switched to '{branch_name}'.",
+                )
+
+        self.push_screen(NewBranchModal(initial_name=suggested), on_modal_close)
 
     def action_new_tag(self) -> None:
         if not self.repo_available:
@@ -1547,6 +1711,9 @@ class GitRepoBrowserApp(App):
         )
 
     def action_open_gh_issue(self) -> None:
+        if self._on_tab("tab-prs"):
+            self._open_selected_pr()
+            return
         if not self.issues_enabled or not self._on_tab("tab-issues"):
             return
         gh_id = self._current_gh_issue_id()
@@ -1554,6 +1721,13 @@ class GitRepoBrowserApp(App):
             self.notify("Select a GitHub issue first.", severity="warning")
             return
         self._open_gh_issue_worker(gh_id)
+
+    def _open_selected_pr(self) -> None:
+        pr_num = self._current_pr_number()
+        if pr_num is None:
+            self.notify("Select a pull request first.", severity="warning")
+            return
+        self._open_gh_pr_worker(pr_num)
 
     async def _run_gh(self, *args: str) -> str | None:
         """Run the GitHub CLI and return its output, or notify and return None on failure."""
@@ -1585,6 +1759,11 @@ class GitRepoBrowserApp(App):
     async def _open_gh_issue_worker(self, issue_id: int) -> None:
         if await self._run_gh("issue", "view", str(issue_id), "--web") is not None:
             self.notify(f"Opened GitHub issue #{issue_id} in browser.")
+
+    @work(exclusive=True)
+    async def _open_gh_pr_worker(self, pr_num: int) -> None:
+        if await self._run_gh("pr", "view", str(pr_num), "--web") is not None:
+            self.notify(f"Opened PR #{pr_num} in browser.")
 
     @on(Button.Pressed, "#btn-stage")
     def btn_stage(self) -> None:
@@ -1860,6 +2039,140 @@ class GitRepoBrowserApp(App):
     @on(Button.Pressed, "#btn-open-issue")
     def btn_open_issue(self) -> None:
         self.action_open_gh_issue()
+
+    @on(Button.Pressed, "#btn-issue-branch")
+    def btn_issue_branch(self) -> None:
+        self._create_branch_from_issue()
+
+    @on(Button.Pressed, "#btn-open-pr")
+    def btn_open_pr(self) -> None:
+        self._open_selected_pr()
+
+    @on(Button.Pressed, "#btn-refresh-prs")
+    @work(exclusive=True)
+    async def btn_refresh_prs(self) -> None:
+        self.notify("Fetching pull requests via `gh` CLI...")
+        out = await self._run_gh(
+            "pr",
+            "list",
+            "--limit",
+            "20",
+            "--json",
+            "number,title,state,headRefName,statusCheckRollup,url",
+        )
+        if out is None:
+            return
+        try:
+            self.prs_cache = parse_gh_prs(out)
+            self._render_prs()
+            self.notify(f"Loaded {len(self.prs_cache)} pull request(s).")
+        except Exception as exc:
+            self.notify(f"PR parse error: {exc}", severity="error")
+
+    @on(Button.Pressed, "#btn-save-notes")
+    def btn_save_notes(self) -> None:
+        self.action_save_notes()
+
+    def action_save_notes(self) -> None:
+        if not self.repo_available or self._notes_path is None:
+            self.notify("Notes are unavailable outside a Git working tree.", severity="error")
+            return
+        content = self.query_one("#notes-editor", TextArea).text
+        self._save_notes_worker(self._notes_path, content)
+
+    @work(exclusive=True, group="notes")
+    async def _save_notes_worker(self, path: Path, content: str) -> None:
+        try:
+            await asyncio.to_thread(save_repo_notes, path, content)
+            self.notify("Saved repository notes.")
+        except Exception as exc:
+            self.notify(f"Failed to save notes: {exc}", severity="error")
+
+    def _copy_value_for_status(self) -> str | None:
+        entry = self._current_status_entry()
+        return entry.path if entry else None
+
+    def _copy_value_for_issue(self) -> str | None:
+        issue = self._current_selected_issue()
+        return f"#{issue['id']}" if issue is not None else None
+
+    def _active_copy_value(self) -> str | None:
+        active = self.query_one("#tabs", TabbedContent).active
+        resolvers: dict[str, Callable[[], str | None]] = {
+            "tab-commits": self._current_commit_target,
+            "tab-status": self._copy_value_for_status,
+            "tab-branches": self._current_branch_target,
+            "tab-tags": lambda: self.selected_tag,
+            "tab-stashes": lambda: self.selected_stash,
+            "tab-files": lambda: str(self.selected_file) if self.selected_file else None,
+            "tab-search": lambda: (
+                f"{self.selected_search_hit[0]}:{self.selected_search_hit[1]}"
+                if self.selected_search_hit
+                else None
+            ),
+            "tab-prs": lambda: (
+                f"#{pr_num}" if (pr_num := self._current_pr_number()) is not None else None
+            ),
+            "tab-issues": self._copy_value_for_issue,
+        }
+        resolver = resolvers.get(active)
+        return resolver() if resolver is not None else None
+
+    def action_copy_active_item(self) -> None:
+        value = self._active_copy_value()
+        if not value:
+            self.notify("Nothing selected to copy.", severity="warning")
+            return
+        self._copy_value_worker(value)
+
+    @work(exclusive=True, group="clipboard")
+    async def _copy_value_worker(self, value: str) -> None:
+        ok, msg = await copy_text_to_clipboard(value, fallback=self.copy_to_clipboard)
+        self.notify(msg, severity="information" if ok else "error")
+
+    def action_switch_repo(self) -> None:
+        repos = load_recent_repos(self.recent_repos_path)
+        current = str(Path(self.git.repo_path).resolve())
+        if current not in repos:
+            repos = [current, *repos]
+
+        def on_selected(target: str | None) -> None:
+            if target:
+                self._switch_to_repo(target)
+
+        self.push_screen(RepoSwitcherModal(repos, current_repo=current), on_selected)
+
+    def _switch_to_repo(self, repo_path: str) -> None:
+        target = Path(repo_path).expanduser()
+        if not target.is_dir():
+            self.notify(f"Directory not found: {repo_path}", severity="error")
+            return
+        resolved = str(target.resolve())
+        self.git = AsyncGitHelper(resolved)
+        self.issue_store = LocalIssueStore(resolved)
+        self.commits_cache = []
+        self.gh_issues = []
+        self.prs_cache = []
+        self.selected_pr_number = None
+        self.search_hits = []
+        self.selected_search_hit = None
+        self._commit_draft = ("", False)
+        self._notes_loaded_path = None
+        self._last_status_snapshot = None
+        self._sync_files_tree_root(target.resolve())
+        self.refresh_all_data()
+        self.notify(f"Switched repository to {target.resolve().name}.")
+
+    @work(exclusive=True, group="watch")
+    async def _poll_status_if_changed(self) -> None:
+        if not self.is_running or not self.repo_available or self._git_op_lock.locked():
+            return
+        ok, snapshot = await self.git.get_status_snapshot()
+        if not ok or self._last_status_snapshot is None:
+            return
+        if snapshot != self._last_status_snapshot:
+            self._last_status_snapshot = snapshot
+            self.refresh_all_data()
 
     @on(Button.Pressed, "#btn-sync-gh")
     @work(exclusive=True)

@@ -18,6 +18,7 @@ from gitcockpit.modals import (
     NewStashModal,
     NewTagModal,
     PushUpstreamModal,
+    RepoSwitcherModal,
     ResetModal,
     TodoScannerModal,
 )
@@ -60,6 +61,9 @@ async def _settle(pilot, name="") -> None:
         "task_run",
         "search",
         "commits_page",
+        "notes",
+        "clipboard",
+        "watch",
     }
     await pilot.pause()
 
@@ -1444,5 +1448,182 @@ def test_github_sync_without_working_gh(
             await _settle(pilot, "btn_sync_gh")
             assert any("gh" in m and "Fetching" not in m for m in messages)
             assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_issue_branch_and_commit_ref_linking(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            app.issue_store.add_issue("Fix parser crash", "details", "bug")
+            app.refresh_all_data()
+            await _settle(pilot)
+
+            app.query_one("#tabs", TabbedContent).active = "tab-issues"
+            await pilot.pause()
+            table = app.query_one("#issues-table", DataTable)
+            table.focus()
+            await pilot.pause()
+            assert app.selected_issue_id == 1
+
+            await pilot.press("B")
+            await wait_until("branch modal", lambda: isinstance(app.screen, NewBranchModal))
+            branch_input = app.screen.query_one("#branch-name", Input)
+            assert branch_input.value == "issue-1-fix-parser-crash"
+            await pilot.press("enter")
+            await _settle(pilot)
+            await wait_until(
+                "issue branch active", lambda: app.current_branch == "issue-1-fix-parser-crash"
+            )
+
+            await pilot.press("C")
+            await wait_until("commit modal", lambda: isinstance(app.screen, CommitModal))
+            commit_text = app.screen.query_one("#commit-msg", TextArea).text
+            assert "Refs #1" in commit_text
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(scenario())
+
+
+def test_prs_tab_refresh_and_open(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import shutil
+
+    original_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else original_which(name)
+    )
+
+    pr_payload = json.dumps(
+        [
+            {
+                "number": 42,
+                "title": "Add PR tab",
+                "state": "OPEN",
+                "headRefName": "feat/prs",
+                "url": "https://github.com/example/repo/pull/42",
+                "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}],
+            }
+        ]
+    )
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        gh_calls: list[tuple[str, ...]] = []
+
+        async def fake_run_gh(*args: str) -> str | None:
+            gh_calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return pr_payload
+            return ""
+
+        app._run_gh = fake_run_gh
+        async with _run_app(app) as pilot:
+            app.query_one("#tabs", TabbedContent).active = "tab-prs"
+            await pilot.pause()
+            app.query_one("#btn-refresh-prs", Button).press()
+            await _settle(pilot, "btn_refresh_prs")
+            tbl = app.query_one("#prs-table", DataTable)
+            assert tbl.row_count == 1
+            tbl.focus()
+            await pilot.pause()
+            assert app.selected_pr_number == 42
+
+            await pilot.press("o")
+            await _settle(pilot, "_open_gh_pr_worker")
+            assert ("pr", "view", "42", "--web") in gh_calls
+
+    asyncio.run(scenario())
+
+
+def test_repo_notes_persistence_and_clean_status(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            app.query_one("#tabs", TabbedContent).active = "tab-notes"
+            await pilot.pause()
+            editor = app.query_one("#notes-editor", TextArea)
+            editor.text = "# Repo Notes\nRemember to run tests."
+            app.query_one("#btn-save-notes", Button).press()
+            await _settle(pilot)
+
+            notes_file = repo / ".git" / "repo_notes.md"
+            assert notes_file.is_file()
+            assert notes_file.read_text(encoding="utf-8") == "# Repo Notes\nRemember to run tests."
+            assert "repo_notes.md" not in app.status_map
+
+        app2 = GitRepoBrowserApp(str(repo))
+        async with _run_app(app2):
+            assert (
+                app2.query_one("#notes-editor", TextArea).text
+                == "# Repo Notes\nRemember to run tests."
+            )
+
+    asyncio.run(scenario())
+
+
+def test_copy_active_item_fallback(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import gitcockpit.workspace as ws
+
+    monkeypatch.setattr(ws.shutil, "which", lambda _name: None)
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        copied: list[str] = []
+        app.copy_to_clipboard = copied.append  # type: ignore[method-assign]
+        async with _run_app(app) as pilot:
+            table = app.query_one("#commits-table", DataTable)
+            table.focus()
+            await pilot.pause()
+            await pilot.press("down")
+            await wait_until("commit selected", lambda: app.selected_commit is not None)
+            expected = app.selected_commit
+            await pilot.press("Y")
+            await _settle(pilot)
+            assert copied == [expected]
+
+    asyncio.run(scenario())
+
+
+def test_multi_repo_switcher(repo: Path, repo_template: Path, tmp_path: Path) -> None:
+    import shutil
+
+    from conftest import run_git
+
+    repo2 = shutil.copytree(repo_template, tmp_path / "other-repo")
+    (repo2 / "extra.txt").write_text("hi\n", encoding="utf-8")
+    run_git(repo2, "add", "extra.txt")
+    run_git(repo2, "commit", "-m", "other-repo-commit")
+    expected_repo2 = str(repo2.resolve())
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            await pilot.press("ctrl+o")
+            await wait_until("switcher modal", lambda: isinstance(app.screen, RepoSwitcherModal))
+            app.screen.query_one("#repo-filter", Input).value = str(repo2)
+            await pilot.press("enter")
+            await _settle(pilot)
+            await wait_until(
+                "switched repo",
+                lambda: (
+                    bool(app.commits_cache)
+                    and app.commits_cache[0]["subject"] == "other-repo-commit"
+                ),
+            )
+            assert app.git.repo_path == expected_repo2
+
+    asyncio.run(scenario())
+
+
+def test_live_working_tree_watcher(repo: Path) -> None:
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo), watch_interval=0.15)
+        async with _run_app(app):
+            assert "watched.txt" not in app.status_map
+            (repo / "watched.txt").write_text("changed externally\n", encoding="utf-8")
+            await wait_until("watcher detected new file", lambda: "watched.txt" in app.status_map)
 
     asyncio.run(scenario())

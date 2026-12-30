@@ -42,6 +42,7 @@ gitcockpit . --no-issues                # Start with Issues hidden
 | `repo` | Path to a Git working copy (root or subdirectory). | `.` |
 | `--limit N` | Maximum number of commits to load | `100` |
 | `--no-issues` | Hide the Issues tab at startup | Issues visible |
+| `--watch-interval S` | Seconds between working-tree status polls (`0` to disable) | `5.0` |
 | `-h`, `--help` | Print usage and exit | |
 
 ## A first commit
@@ -59,13 +60,19 @@ If a commit fails or you cancel the dialog, GitCockpit keeps your message until 
 
 | Tab | What you can do |
 | --- | --- |
-| **Commits** | Find a commit by hash, author, or subject. Inspect its patch and change statistics. |
-| **Status** | Review working tree changes, preview untracked text files, and stage or unstage files. |
-| **Branches** | Filter by branch name, tip hash, or subject. Switch branches, create one, or delete a local branch. |
-| **Files** | Browse the working directory as a tree and select a file to read its contents. |
-| **Issues** | Keep local tasks alongside issues fetched from GitHub. |
+| **Commits** | Find a commit by hash, author, or subject. Inspect its patch and change statistics, load more history (`L`), cherry-pick (`y`), revert (`v`), or reset (`R`). |
+| **Status** | Review working tree changes, preview untracked text files, stage/unstage (`Space`, `a`, `u`), discard (`x`), open in `$EDITOR` (`e`), run pre-commit checks, and commit (`Shift+C`, with amend and optional AI drafting). |
+| **Branches** | Filter by branch name, tip hash, or subject. Switch branches, create (`b`), delete (`d`), fetch (`f`), pull (`p`), push (`Shift+P`), merge (`M`), or rebase (`B`). |
+| **Tags** | Browse tags with `git show` previews, create (`t`), delete (`d`), and push tags. |
+| **Stashes** | Create (`s`), inspect diffs, pop, apply, and drop stashes. |
+| **Files** | Browse the working directory (excluding `.git` and cache dirs), cycle Content / Blame / History (`m`), and open files in `$EDITOR` (`e`). |
+| **Search** | Run repository-wide search (`rg` with `git grep` fallback), preview highlighted lines, and open matches in `$EDITOR` (`e`). |
+| **Tasks** | Auto-detect and run project tasks from `Makefile`, `justfile`, `package.json`, and `pyproject.toml` with live streaming output and cancellation. |
+| **PRs** | Inspect GitHub Pull Requests and CI check statuses via `gh`, and open PRs in the browser (`o`). Automatically hidden when `gh` is unavailable. |
+| **Issues** | Keep local tasks alongside issues fetched from GitHub, create linked branches (`B`), scan `TODO`/`FIXME`/`HACK` comments to promote them to issues, and open GitHub issues in the browser (`o`). |
+| **Notes** | Persistent per-repository Markdown scratchpad stored in `.git/repo_notes.md` (`Ctrl+S` to save, never appears in `git status`). |
 
-Press **/** to filter commits, branches, and issues. Matching ignores case. Press **Esc** to clear the filter. Search covers the commits already loaded, so increase `--limit` if an older commit is missing.
+Press **/** to filter commits, branches, and issues. Matching ignores case. Press **Esc** to clear the filter. Search covers the commits already loaded, so increase `--limit` or press **L** to load more.
 
 ## Keyboard shortcuts
 
@@ -77,14 +84,17 @@ Uppercase shortcuts use **Shift**. In particular, **c** changes a local issue's 
 | --- | --- |
 | `/` / `Esc` | Focus search / clear the filter. In a dialog, `Esc` cancels |
 | `r` | Refresh repository data |
-| `Space` | Stage or unstage the highlighted file |
-| `Shift+C` | Open the commit dialog |
-| `b` | Create a branch and switch to it |
-| `d` | Open the deletion dialog for the selected branch |
+| `Space` / `a` / `u` / `x` | Stage/unstage file, stage all, unstage all, discard file (Status) |
+| `Shift+C` | Open the commit dialog (supports amend and AI draft) |
+| `L` / `y` / `v` / `R` | Load more commits, cherry-pick, revert, reset (Commits) |
+| `b` / `d` / `f` / `M` / `B` | New branch, delete branch/tag, fetch, merge, rebase |
 | `p` / `Shift+P` | Pull / push using the current Git configuration |
-| `i` | Show or hide Issues |
-| `n` | Create a local issue |
-| `c` | Close or reopen the selected local issue |
+| `t` / `s` | Create tag / stash changes |
+| `m` / `e` | Cycle file view mode (Files) / open in `$EDITOR` or edit local issue |
+| `i` / `n` / `c` / `o` | Toggle Issues tab, new local issue, close/reopen local issue, open GitHub issue/PR in browser |
+| `Ctrl+S` | Save repository notes (Notes tab) |
+| `Shift+Y` | Copy active item (commit hash, branch, file path, PR/issue `#id`) to clipboard |
+| `Ctrl+O` | Open multi-repo switcher (recent repositories or path) |
 | `q` | Quit |
 
 Pull runs `git pull` directly. Push runs `git push` directly; if a branch has no upstream yet, GitCockpit prompts you to choose a remote and confirm setting upstream tracking (`git push -u <remote> <branch>`) before retrying. The branch deletion dialog also offers force deletion, which can remove a branch with unmerged commits.

@@ -51,11 +51,19 @@ class NewBranchModal(CancellableModal[str]):
     }
     """
 
+    def __init__(self, initial_name: str = "") -> None:
+        super().__init__()
+        self.initial_name = initial_name
+
     def compose(self) -> ComposeResult:
         with Vertical(id="branch-dialog"):
             yield Static("Create & Switch to New Branch")
             yield Label("Branch Name")
-            yield Input(placeholder="feature/my-new-branch", id="branch-name")
+            yield Input(
+                value=self.initial_name,
+                placeholder="feature/my-new-branch",
+                id="branch-name",
+            )
             with Horizontal(id="branch-buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
                 yield Button("Create", variant="primary", id="create-branch")
@@ -611,3 +619,97 @@ class PushUpstreamModal(CancellableModal[str]):
         tbl = self.query_one("#remote-table", DataTable)
         if tbl.cursor_row is not None and 0 <= tbl.cursor_row < len(self.remotes):
             self.dismiss(self.remotes[tbl.cursor_row])
+
+
+class RepoSwitcherModal(CancellableModal[str]):
+    """Filter recent repositories or enter a path to switch without restarting."""
+
+    CSS = """
+    RepoSwitcherModal {
+        align: center middle;
+    }
+    #repo-switcher-dialog {
+        width: 84;
+        height: 24;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #repo-table {
+        height: 1fr;
+        margin-top: 1;
+    }
+    #repo-switcher-buttons {
+        align: right middle;
+        height: 3;
+        margin-top: 1;
+    }
+    #repo-switcher-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(self, repos: list[str], current_repo: str = "") -> None:
+        super().__init__()
+        self.repos = list(repos)
+        self.current_repo = current_repo
+        self._filtered: list[str] = list(repos)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="repo-switcher-dialog"):
+            yield Static("Switch Repository")
+            yield Input(
+                placeholder="Filter recent repos or enter a path (Enter)...",
+                id="repo-filter",
+            )
+            yield DataTable(id="repo-table", cursor_type="row")
+            with Horizontal(id="repo-switcher-buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button("Switch", variant="primary", id="switch-repo")
+
+    def on_mount(self) -> None:
+        tbl = self.query_one("#repo-table", DataTable)
+        tbl.add_columns("Current", "Repository Path")
+        self._render_repos("")
+        self.query_one("#repo-filter", Input).focus()
+
+    def _render_repos(self, query: str) -> None:
+        tbl = self.query_one("#repo-table", DataTable)
+        tbl.clear()
+        q = query.strip().lower()
+        self._filtered = [r for r in self.repos if not q or q in r.lower()]
+        for idx, path in enumerate(self._filtered):
+            marker = "*" if path == self.current_repo else ""
+            tbl.add_row(marker, path, key=str(idx))
+
+    @on(Input.Changed, "#repo-filter")
+    def handle_filter_changed(self, event: Input.Changed) -> None:
+        self._render_repos(event.value)
+
+    @on(Input.Submitted, "#repo-filter")
+    def handle_filter_submitted(self) -> None:
+        self._confirm_selection()
+
+    @on(DataTable.RowSelected, "#repo-table")
+    def handle_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.row_key and event.row_key.value is not None:
+            self.dismiss(self._filtered[int(event.row_key.value)])
+
+    @on(Button.Pressed, "#switch-repo")
+    def handle_switch(self) -> None:
+        self._confirm_selection()
+
+    def _confirm_selection(self) -> None:
+        tbl = self.query_one("#repo-table", DataTable)
+        if (
+            self._filtered
+            and tbl.cursor_row is not None
+            and 0 <= tbl.cursor_row < len(self._filtered)
+        ):
+            self.dismiss(self._filtered[tbl.cursor_row])
+            return
+        typed = self.query_one("#repo-filter", Input).value.strip()
+        if typed:
+            self.dismiss(typed)
+            return
+        self.notify("Select a repository or enter a path.", severity="warning")

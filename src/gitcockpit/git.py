@@ -59,6 +59,7 @@ class StatusResult:
     ok: bool
     entries: list[StatusEntry]
     error: str = ""
+    raw: bytes = b""
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,7 +353,17 @@ class AsyncGitHelper:
         if not ok:
             err = stderr.decode("utf-8", errors="replace").strip() or "git status failed"
             return StatusResult(ok=False, entries=[], error=err)
-        return StatusResult(ok=True, entries=self._parse_porcelain_z(stdout))
+        return StatusResult(ok=True, entries=self._parse_porcelain_z(stdout), raw=stdout)
+
+    async def get_status_snapshot(self) -> tuple[bool, bytes]:
+        """Return raw porcelain-z bytes for lightweight change detection."""
+        ctx = await self._ensure_context()
+        if not ctx.is_work_tree:
+            return False, b""
+        ok, stdout, _, _ = await self.run_git_bytes(
+            "status", "--porcelain=v1", "-z", "--untracked-files=all"
+        )
+        return ok, stdout if ok else b""
 
     async def get_status_files(self) -> list[dict[str, str]]:
         res = await self.get_status_result()
