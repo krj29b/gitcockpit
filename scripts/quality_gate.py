@@ -110,7 +110,7 @@ def _hygiene_gate() -> GateResult:
         )
 
     pkg = ROOT / "src" / "gitcockpit"
-    for module in ("git.py", "issues.py", "tasks.py", "runner.py", "workspace.py"):
+    for module in ("git.py", "issues.py", "tasks.py", "runner.py", "workspace.py", "dist.py"):
         text = (pkg / module).read_text(encoding="utf-8")
         if re.search(r"^\s*(?:from|import)\s+(?:textual|rich)\b", text, re.MULTILINE):
             errors.append(f"{module} must not import Textual/Rich (see AGENTS.md conventions)")

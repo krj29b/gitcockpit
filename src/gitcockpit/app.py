@@ -32,9 +32,11 @@ from textual.widgets import (
     TextArea,
 )
 
+from .dist import clean_output_dir, detect_dist_targets
 from .git import AsyncGitHelper, RepoContext, StatusEntry, StatusResult
 from .issues import IssueStoreError, LocalIssueStore
 from .modals import (
+    BuildDistModal,
     CommitModal,
     ConfirmDeleteBranchModal,
     ConfirmModal,
@@ -191,6 +193,8 @@ class GitRepoBrowserApp(App):
         Binding("q", "quit", "Quit"),
         Binding("Y", "copy_active_item", "Copy", show=False),
         Binding("ctrl+o", "switch_repo", "Switch Repo", show=False),
+        Binding("ctrl+b", "open_build_dist", "Build Dist", show=False),
+        Binding("ctrl+x", "cancel_build", "Cancel Build", show=False),
         Binding("b", "new_branch", "New Branch", show=False),
         Binding("t", "new_tag", "New Tag", show=False),
         Binding("s", "stash_push", "Stash", show=False),
@@ -250,6 +254,7 @@ class GitRepoBrowserApp(App):
         self.selected_task_idx: int | None = None
 
         self.process_coordinator = ProcessCoordinator()
+        self.build_coordinator = ProcessCoordinator()
         self.trusted_exec_roots: set[str] = set()
         self._prompted_legacy_paths: set[Path] = set()
         self._git_op_lock = asyncio.Lock()
@@ -374,6 +379,7 @@ class GitRepoBrowserApp(App):
 
     async def on_unmount(self) -> None:
         await self.process_coordinator.shutdown()
+        await self.build_coordinator.shutdown()
 
     def _setup_tables(self) -> None:
         self.query_one("#commits-table", DataTable).add_columns("Hash", "Author", "When", "Subject")
@@ -2173,6 +2179,79 @@ class GitRepoBrowserApp(App):
         if snapshot != self._last_status_snapshot:
             self._last_status_snapshot = snapshot
             self.refresh_all_data()
+
+    # -----------------------------------------------------------------
+    # Dist Artifact Builder (Plan 003 Phase 1)
+    # -----------------------------------------------------------------
+
+    async def action_open_build_dist(self) -> None:
+        if not self.repo_available:
+            self.notify("Build is unavailable outside a Git working tree.", severity="error")
+            return
+        ctx = self.git.context
+        git_dir = ctx.git_dir if ctx is not None else None
+        targets, status_res = await asyncio.gather(
+            asyncio.to_thread(detect_dist_targets, self.git.repo_path, git_dir),
+            self.git.get_status_result(),
+        )
+        is_dirty = (not status_res.ok) or bool(status_res.entries)
+
+        def on_close(result: dict[str, object] | None) -> None:
+            if not result:
+                return
+            raw_cmd = result.get("command")
+            if not isinstance(raw_cmd, list) or not raw_cmd:
+                return
+            cmd = [str(part) for part in raw_cmd]
+            output_dir = str(result.get("output_dir", ""))
+            clean = bool(result.get("clean", False))
+            self._run_build_worker(cmd, output_dir, clean)
+
+        self.push_screen(BuildDistModal(targets, is_dirty=is_dirty), on_close)
+
+    @work(group="build_cancel")
+    async def action_cancel_build(self) -> None:
+        if not self.build_coordinator.is_running:
+            self.notify("No running build.", severity="warning")
+            return
+        if await self.build_coordinator.cancel():
+            self.notify("Build cancelled.", severity="warning")
+
+    @work(exclusive=True, group="build")
+    async def _run_build_worker(self, cmd: list[str], output_dir: str, clean: bool) -> None:
+        missing = check_runner_available(cmd)
+        if missing is not None:
+            self.notify(missing, severity="error")
+            return
+        log = self.query_one("#detail-view", RichLog)
+        log.clear()
+        if clean and output_dir:
+            try:
+                await asyncio.to_thread(clean_output_dir, self.git.repo_path, output_dir)
+                log.write(Text(f"Cleaned output directory: {output_dir}\n"))
+            except (OSError, ValueError) as exc:
+                log.write(Text(f"Failed to clean {output_dir}: {exc}\n"))
+                self.notify(f"Clean failed: {exc}", severity="error")
+                return
+        log.write(Text(f"$ {format_command(cmd)}\n"))
+        result = await self.build_coordinator.run(
+            cmd,
+            self.git.repo_path,
+            on_line=lambda line: log.write(Text(line)),
+        )
+        if result.error:
+            log.write(Text(f"Failed to start build: {result.error}"))
+            self.notify(f"Build failed: {result.error}", severity="error")
+            return
+        if result.cancelled:
+            log.write(Text("\n[Build cancelled]"))
+            return
+        if result.returncode == 0:
+            log.write(Text("\n[Build succeeded]"))
+            self.notify("Build succeeded.")
+        else:
+            log.write(Text(f"\n[Build failed (exit {result.returncode})]"))
+            self.notify(f"Build failed (exit {result.returncode}).", severity="error")
 
     @on(Button.Pressed, "#btn-sync-gh")
     @work(exclusive=True)

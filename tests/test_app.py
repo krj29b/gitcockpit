@@ -10,6 +10,7 @@ from textual.widgets import Button, Checkbox, DataTable, Input, Static, TabbedCo
 from conftest import wait_until
 from gitcockpit.app import GitRepoBrowserApp
 from gitcockpit.modals import (
+    BuildDistModal,
     CommitModal,
     ConfirmDeleteBranchModal,
     ConfirmModal,
@@ -64,6 +65,8 @@ async def _settle(pilot, name="") -> None:
         "notes",
         "clipboard",
         "watch",
+        "build",
+        "build_cancel",
     }
     await pilot.pause()
 
@@ -1625,5 +1628,83 @@ def test_live_working_tree_watcher(repo: Path) -> None:
             assert "watched.txt" not in app.status_map
             (repo / "watched.txt").write_text("changed externally\n", encoding="utf-8")
             await wait_until("watcher detected new file", lambda: "watched.txt" in app.status_map)
+
+    asyncio.run(scenario())
+
+
+def test_build_dist_dirty_guard_and_streaming(repo: Path) -> None:
+    import shlex
+    import sys
+
+    from textual.widgets import RichLog
+
+    dist_dir = repo / "dist"
+    dist_dir.mkdir()
+    stale = dist_dir / "stale.txt"
+    stale.write_text("old", encoding="utf-8")
+
+    script = (
+        "from pathlib import Path; "
+        "print('step-1', flush=True); "
+        "Path('dist').mkdir(exist_ok=True); "
+        "Path('dist/artifact.txt').write_text('built', encoding='utf-8'); "
+        "print('step-2', flush=True)"
+    )
+    cmd_str = shlex.join([sys.executable, "-c", script])
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            await pilot.press("ctrl+b")
+            await wait_until("build modal", lambda: isinstance(app.screen, BuildDistModal))
+            # Dirty repo blocks build until override checkbox is checked.
+            app.screen.query_one("#build-cmd", Input).value = cmd_str
+            await pilot.click("#start-build")
+            button = app.screen.query_one("#start-build", Button)
+            await wait_until("build button ready", lambda: not button.has_class("-active"))
+            assert isinstance(app.screen, BuildDistModal)
+
+            app.screen.query_one("#allow-dirty", Checkbox).value = True
+            await pilot.click("#start-build")
+            await wait_until(
+                "build modal closed", lambda: not isinstance(app.screen, BuildDistModal)
+            )
+            await _settle(pilot)
+
+            rendered = "\n".join(line.text for line in app.query_one("#detail-view", RichLog).lines)
+            assert "step-1" in rendered
+            assert "step-2" in rendered
+            assert "[Build succeeded]" in rendered
+
+    asyncio.run(scenario())
+    assert not stale.exists()
+    assert (dist_dir / "artifact.txt").read_text(encoding="utf-8") == "built"
+
+
+def test_build_dist_cancellation(repo: Path) -> None:
+    import shlex
+    import sys
+
+    from textual.widgets import RichLog
+
+    script = "import time; print('BUILD_READY', flush=True); time.sleep(30)"
+    cmd_str = shlex.join([sys.executable, "-c", script])
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            await pilot.press("ctrl+b")
+            await wait_until("build modal", lambda: isinstance(app.screen, BuildDistModal))
+            app.screen.query_one("#allow-dirty", Checkbox).value = True
+            app.screen.query_one("#clean-output", Checkbox).value = False
+            app.screen.query_one("#build-cmd", Input).value = cmd_str
+            await pilot.click("#start-build")
+            await wait_until("build running", lambda: app.build_coordinator.is_running)
+
+            await pilot.press("ctrl+x")
+            await wait_until("build stopped", lambda: not app.build_coordinator.is_running)
+            await _settle(pilot)
+            rendered = "\n".join(line.text for line in app.query_one("#detail-view", RichLog).lines)
+            assert "[Build cancelled]" in rendered
 
     asyncio.run(scenario())

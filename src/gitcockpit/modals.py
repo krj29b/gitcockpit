@@ -1,5 +1,6 @@
-"""Modal dialogs: branch create/delete, commit, new issue."""
+"""Modal dialogs: branch create/delete, commit, new issue, dist build."""
 
+import shlex
 from collections.abc import Awaitable, Callable
 
 from textual import on, work
@@ -7,7 +8,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static, TextArea
+from textual.widgets import Button, Checkbox, DataTable, Input, Label, Select, Static, TextArea
 
 from .tasks import MAX_AI_DIFF_CHARS
 
@@ -713,3 +714,101 @@ class RepoSwitcherModal(CancellableModal[str]):
             self.dismiss(typed)
             return
         self.notify("Select a repository or enter a path.", severity="warning")
+
+
+class BuildDistModal(CancellableModal[dict[str, object]]):
+    """Configure and launch a dist artifact build with dirty-tree guard."""
+
+    CSS = """
+    BuildDistModal {
+        align: center middle;
+    }
+    #build-dialog {
+        width: 76;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #build-dialog Label {
+        margin-top: 1;
+        text-style: bold;
+    }
+    #dirty-warning {
+        color: $text-warning;
+        margin-top: 1;
+    }
+    #build-buttons {
+        align: right middle;
+        height: 3;
+        margin-top: 1;
+    }
+    #build-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(self, targets: list[dict[str, object]], *, is_dirty: bool = False) -> None:
+        super().__init__()
+        self.targets = list(targets)
+        self.is_dirty = is_dirty
+
+    def _target_command_str(self, target: dict[str, object]) -> str:
+        raw_cmd = target.get("command")
+        if isinstance(raw_cmd, list):
+            return shlex.join(str(part) for part in raw_cmd)
+        return ""
+
+    def compose(self) -> ComposeResult:
+        default_cmd = self._target_command_str(self.targets[0]) if self.targets else ""
+        default_out = str(self.targets[0].get("output_dir", "dist")) if self.targets else "dist"
+        with Vertical(id="build-dialog"):
+            yield Static("Build Distribution Artifacts")
+            if self.is_dirty:
+                yield Static("Warning: Working tree has uncommitted changes.", id="dirty-warning")
+                yield Checkbox("Allow build on dirty working tree", value=False, id="allow-dirty")
+            if len(self.targets) > 1:
+                yield Label("Detected Profile")
+                options = [(str(t["name"]), idx) for idx, t in enumerate(self.targets)]
+                yield Select(options, value=0, allow_blank=False, id="build-target")
+            yield Label("Build Command")
+            yield Input(value=default_cmd, placeholder="uv build --clear", id="build-cmd")
+            yield Label("Output Directory")
+            yield Input(value=default_out, placeholder="dist", id="build-output-dir")
+            yield Checkbox("Clean output directory before build", value=True, id="clean-output")
+            with Horizontal(id="build-buttons"):
+                yield Button("Cancel", variant="default", id="cancel")
+                yield Button("Build", variant="primary", id="start-build")
+
+    def on_mount(self) -> None:
+        self.query_one("#build-cmd", Input).focus()
+
+    @on(Select.Changed, "#build-target")
+    def handle_target_changed(self, event: Select.Changed) -> None:
+        if isinstance(event.value, int) and 0 <= event.value < len(self.targets):
+            target = self.targets[event.value]
+            self.query_one("#build-cmd", Input).value = self._target_command_str(target)
+            self.query_one("#build-output-dir", Input).value = str(target.get("output_dir", "dist"))
+
+    @on(Input.Submitted, "#build-cmd")
+    @on(Input.Submitted, "#build-output-dir")
+    @on(Button.Pressed, "#start-build")
+    def handle_submit(self) -> None:
+        if self.is_dirty and not self.query_one("#allow-dirty", Checkbox).value:
+            self.notify(
+                "Working tree has uncommitted changes. Check the override box to build.",
+                severity="warning",
+            )
+            return
+        raw_cmd = self.query_one("#build-cmd", Input).value.strip()
+        try:
+            cmd = shlex.split(raw_cmd)
+        except ValueError as exc:
+            self.notify(f"Invalid build command: {exc}", severity="error")
+            return
+        if not cmd:
+            self.notify("Build command cannot be empty.", severity="error")
+            return
+        output_dir = self.query_one("#build-output-dir", Input).value.strip()
+        clean = self.query_one("#clean-output", Checkbox).value
+        self.dismiss({"command": cmd, "output_dir": output_dir, "clean": clean})
