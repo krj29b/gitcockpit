@@ -748,10 +748,17 @@ class BuildDistModal(CancellableModal[dict[str, object]]):
     }
     """
 
-    def __init__(self, targets: list[dict[str, object]], *, is_dirty: bool = False) -> None:
+    def __init__(
+        self,
+        targets: list[dict[str, object]],
+        *,
+        is_dirty: bool = False,
+        twine_available: bool = False,
+    ) -> None:
         super().__init__()
         self.targets = list(targets)
         self.is_dirty = is_dirty
+        self.twine_available = twine_available
 
     def _target_command_str(self, target: dict[str, object]) -> str:
         raw_cmd = target.get("command")
@@ -776,6 +783,12 @@ class BuildDistModal(CancellableModal[dict[str, object]]):
             yield Label("Output Directory")
             yield Input(value=default_out, placeholder="dist", id="build-output-dir")
             yield Checkbox("Clean output directory before build", value=True, id="clean-output")
+            yield Checkbox(
+                "Check artifacts with twine after build",
+                value=False,
+                disabled=not self.twine_available,
+                id="check-artifacts",
+            )
             with Horizontal(id="build-buttons"):
                 yield Button("Cancel", variant="default", id="cancel")
                 yield Button("Build", variant="primary", id="start-build")
@@ -811,4 +824,12 @@ class BuildDistModal(CancellableModal[dict[str, object]]):
             return
         output_dir = self.query_one("#build-output-dir", Input).value.strip()
         clean = self.query_one("#clean-output", Checkbox).value
-        self.dismiss({"command": cmd, "output_dir": output_dir, "clean": clean})
+        check_artifacts = self.query_one("#check-artifacts", Checkbox).value
+        self.dismiss(
+            {
+                "command": cmd,
+                "output_dir": output_dir,
+                "clean": clean,
+                "check_artifacts": check_artifacts,
+            }
+        )

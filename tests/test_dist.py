@@ -1,11 +1,21 @@
+import hashlib
 import json
 import sys
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from gitcockpit.dist import clean_output_dir, detect_dist_targets
+from gitcockpit.dist import (
+    clean_output_dir,
+    collect_artifact_manifest,
+    detect_dist_targets,
+    detect_twine_check_command,
+    format_artifact_manifest,
+    format_size,
+    wheel_top_level_entries,
+)
 
 
 def test_detect_dist_targets_custom_and_backends(tmp_path: Path) -> None:
@@ -74,3 +84,64 @@ def test_clean_output_dir_and_traversal_guard(tmp_path: Path) -> None:
         clean_output_dir(tmp_path, "..")
     with pytest.raises(ValueError, match="outside repository"):
         clean_output_dir(tmp_path, ".")
+
+
+def test_artifact_manifest_and_wheel_entries(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    whl = dist_dir / "demo-0.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(whl, "w") as zf:
+        zf.writestr("demo/__init__.py", "__version__ = '0.1.0'\n")
+        zf.writestr("demo-0.1.0.dist-info/METADATA", "Name: demo\n")
+    sdist = dist_dir / "demo-0.1.0.tar.gz"
+    sdist.write_bytes(b"tarball-bytes")
+
+    artifacts = collect_artifact_manifest(tmp_path, "dist")
+    assert [a["name"] for a in artifacts] == [whl.name, sdist.name]
+    assert artifacts[0]["wheel_entries"] == ["demo-0.1.0.dist-info/", "demo/"]
+    assert artifacts[1]["sha256"] == hashlib.sha256(b"tarball-bytes").hexdigest()
+
+    rendered = format_artifact_manifest(artifacts)
+    assert "Artifact Manifest:" in rendered
+    assert whl.name in rendered
+    assert "wheel entries: demo-0.1.0.dist-info/, demo/" in rendered
+
+
+def test_artifact_manifest_edge_cases(tmp_path: Path) -> None:
+    assert format_artifact_manifest([]) == "Artifact Manifest: (no files found)"
+    assert collect_artifact_manifest(tmp_path, "..") == []
+    assert format_size(512) == "512 B"
+    assert format_size(2048) == "2.0 KiB"
+
+    bad_whl = tmp_path / "corrupt.whl"
+    bad_whl.write_bytes(b"not a zip")
+    assert wheel_top_level_entries(bad_whl) == []
+
+
+def test_detect_twine_check_command(tmp_path: Path) -> None:
+    artifacts = [
+        {"name": "demo-0.1.0-py3-none-any.whl", "path": str(tmp_path / "demo.whl")},
+        {"name": "notes.txt", "path": str(tmp_path / "notes.txt")},
+    ]
+    with patch(
+        "gitcockpit.dist.shutil.which",
+        side_effect=lambda name: "/usr/bin/twine" if name == "twine" else None,
+    ):
+        assert detect_twine_check_command(artifacts) == [
+            "twine",
+            "check",
+            str(tmp_path / "demo.whl"),
+        ]
+    with patch(
+        "gitcockpit.dist.shutil.which",
+        side_effect=lambda name: "/usr/bin/uvx" if name == "uvx" else None,
+    ):
+        assert detect_twine_check_command(artifacts) == [
+            "uvx",
+            "twine",
+            "check",
+            str(tmp_path / "demo.whl"),
+        ]
+    with patch("gitcockpit.dist.shutil.which", return_value=None):
+        assert detect_twine_check_command(artifacts) is None
+    assert detect_twine_check_command([{"name": "notes.txt", "path": "notes.txt"}]) is None

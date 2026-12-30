@@ -32,7 +32,13 @@ from textual.widgets import (
     TextArea,
 )
 
-from .dist import clean_output_dir, detect_dist_targets
+from .dist import (
+    clean_output_dir,
+    collect_artifact_manifest,
+    detect_dist_targets,
+    detect_twine_check_command,
+    format_artifact_manifest,
+)
 from .git import AsyncGitHelper, RepoContext, StatusEntry, StatusResult
 from .issues import IssueStoreError, LocalIssueStore
 from .modals import (
@@ -2195,6 +2201,7 @@ class GitRepoBrowserApp(App):
             self.git.get_status_result(),
         )
         is_dirty = (not status_res.ok) or bool(status_res.entries)
+        twine_available = shutil.which("twine") is not None or shutil.which("uvx") is not None
 
         def on_close(result: dict[str, object] | None) -> None:
             if not result:
@@ -2205,9 +2212,13 @@ class GitRepoBrowserApp(App):
             cmd = [str(part) for part in raw_cmd]
             output_dir = str(result.get("output_dir", ""))
             clean = bool(result.get("clean", False))
-            self._run_build_worker(cmd, output_dir, clean)
+            check_artifacts = bool(result.get("check_artifacts", False))
+            self._run_build_worker(cmd, output_dir, clean, check_artifacts=check_artifacts)
 
-        self.push_screen(BuildDistModal(targets, is_dirty=is_dirty), on_close)
+        self.push_screen(
+            BuildDistModal(targets, is_dirty=is_dirty, twine_available=twine_available),
+            on_close,
+        )
 
     @work(group="build_cancel")
     async def action_cancel_build(self) -> None:
@@ -2218,21 +2229,22 @@ class GitRepoBrowserApp(App):
             self.notify("Build cancelled.", severity="warning")
 
     @work(exclusive=True, group="build")
-    async def _run_build_worker(self, cmd: list[str], output_dir: str, clean: bool) -> None:
+    async def _run_build_worker(
+        self,
+        cmd: list[str],
+        output_dir: str,
+        clean: bool,
+        *,
+        check_artifacts: bool = False,
+    ) -> None:
         missing = check_runner_available(cmd)
         if missing is not None:
             self.notify(missing, severity="error")
             return
         log = self.query_one("#detail-view", RichLog)
         log.clear()
-        if clean and output_dir:
-            try:
-                await asyncio.to_thread(clean_output_dir, self.git.repo_path, output_dir)
-                log.write(Text(f"Cleaned output directory: {output_dir}\n"))
-            except (OSError, ValueError) as exc:
-                log.write(Text(f"Failed to clean {output_dir}: {exc}\n"))
-                self.notify(f"Clean failed: {exc}", severity="error")
-                return
+        if clean and output_dir and not await self._clean_build_dir(log, output_dir):
+            return
         log.write(Text(f"$ {format_command(cmd)}\n"))
         result = await self.build_coordinator.run(
             cmd,
@@ -2246,12 +2258,56 @@ class GitRepoBrowserApp(App):
         if result.cancelled:
             log.write(Text("\n[Build cancelled]"))
             return
-        if result.returncode == 0:
-            log.write(Text("\n[Build succeeded]"))
-            self.notify("Build succeeded.")
-        else:
+        if result.returncode != 0:
             log.write(Text(f"\n[Build failed (exit {result.returncode})]"))
             self.notify(f"Build failed (exit {result.returncode}).", severity="error")
+            return
+        log.write(Text("\n[Build succeeded]"))
+        self.notify("Build succeeded.")
+        await self._post_build_verify(log, output_dir, check_artifacts)
+
+    async def _clean_build_dir(self, log: RichLog, output_dir: str) -> bool:
+        try:
+            await asyncio.to_thread(clean_output_dir, self.git.repo_path, output_dir)
+            log.write(Text(f"Cleaned output directory: {output_dir}\n"))
+            return True
+        except (OSError, ValueError) as exc:
+            log.write(Text(f"Failed to clean {output_dir}: {exc}\n"))
+            self.notify(f"Clean failed: {exc}", severity="error")
+            return False
+
+    async def _post_build_verify(
+        self, log: RichLog, output_dir: str, check_artifacts: bool
+    ) -> None:
+        if not output_dir or not self.is_running:
+            return
+        artifacts = await asyncio.to_thread(
+            collect_artifact_manifest, self.git.repo_path, output_dir
+        )
+        if not self.is_running:
+            return
+        log.write(Text(f"\n{format_artifact_manifest(artifacts)}"))
+        if not check_artifacts:
+            return
+        twine_cmd = detect_twine_check_command(artifacts)
+        if twine_cmd is None:
+            self.notify("No Python artifacts or twine/uvx found to check.", severity="warning")
+            return
+        log.write(Text(f"\n$ {format_command(twine_cmd)}\n"))
+        check_res = await self.build_coordinator.run(
+            twine_cmd,
+            self.git.repo_path,
+            on_line=lambda line: log.write(Text(line)),
+        )
+        if check_res.error:
+            log.write(Text(f"\n[Artifact check failed: {check_res.error}]"))
+            self.notify(f"Artifact check failed: {check_res.error}", severity="error")
+        elif check_res.returncode == 0:
+            log.write(Text("\n[Artifact check PASSED]"))
+            self.notify("Artifact check passed.")
+        else:
+            log.write(Text(f"\n[Artifact check FAILED (exit {check_res.returncode})]"))
+            self.notify("Artifact check failed.", severity="error")
 
     @on(Button.Pressed, "#btn-sync-gh")
     @work(exclusive=True)

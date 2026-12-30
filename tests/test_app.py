@@ -1675,10 +1675,60 @@ def test_build_dist_dirty_guard_and_streaming(repo: Path) -> None:
             assert "step-1" in rendered
             assert "step-2" in rendered
             assert "[Build succeeded]" in rendered
+            assert "Artifact Manifest:" in rendered
+            assert "artifact.txt" in rendered
 
     asyncio.run(scenario())
     assert not stale.exists()
     assert (dist_dir / "artifact.txt").read_text(encoding="utf-8") == "built"
+
+
+def test_build_dist_twine_check(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shlex
+    import sys
+
+    from textual.widgets import RichLog
+
+    import gitcockpit.app as app_module
+
+    script = (
+        "import zipfile; from pathlib import Path; "
+        "Path('dist').mkdir(exist_ok=True); "
+        "zf = zipfile.ZipFile('dist/demo-0.1.0-py3-none-any.whl', 'w'); "
+        "zf.writestr('demo/__init__.py', ''); zf.close()"
+    )
+    cmd_str = shlex.join([sys.executable, "-c", script])
+    monkeypatch.setattr(
+        app_module,
+        "detect_twine_check_command",
+        lambda _artifacts: [sys.executable, "-c", "print('Checking dist: PASSED')"],
+    )
+    monkeypatch.setattr(
+        app_module.shutil,
+        "which",
+        lambda name: "/usr/bin/twine" if name == "twine" else None,
+    )
+
+    async def scenario() -> None:
+        app = GitRepoBrowserApp(str(repo))
+        async with _run_app(app) as pilot:
+            await pilot.press("ctrl+b")
+            await wait_until("build modal", lambda: isinstance(app.screen, BuildDistModal))
+            app.screen.query_one("#allow-dirty", Checkbox).value = True
+            app.screen.query_one("#check-artifacts", Checkbox).value = True
+            app.screen.query_one("#build-cmd", Input).value = cmd_str
+            await pilot.click("#start-build")
+            await wait_until(
+                "build modal closed", lambda: not isinstance(app.screen, BuildDistModal)
+            )
+            await _settle(pilot)
+
+            rendered = "\n".join(line.text for line in app.query_one("#detail-view", RichLog).lines)
+            assert "wheel entries: demo/" in rendered
+            assert "Checking dist: PASSED" in rendered
+            assert "[Artifact check PASSED]" in rendered
+
+    asyncio.run(scenario())
 
 
 def test_build_dist_cancellation(repo: Path) -> None:

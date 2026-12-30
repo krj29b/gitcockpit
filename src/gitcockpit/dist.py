@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
 import sys
+import zipfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .tasks import MAX_MANIFEST_BYTES
@@ -178,3 +181,100 @@ def clean_output_dir(repo_path: str | Path, output_dir: str) -> None:
             shutil.rmtree(child)
         else:
             child.unlink(missing_ok=True)
+
+
+def format_size(num_bytes: int) -> str:
+    """Format a byte count as a compact human-readable size."""
+    size = float(max(0, num_bytes))
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024.0 or unit == "GiB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{num_bytes} B"
+
+
+def sha256_file(path: Path) -> str:
+    """Compute the hex SHA-256 digest of a file in chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65_536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def wheel_top_level_entries(path: Path) -> list[str]:
+    """Return sorted unique top-level archive entries for a `.whl` file."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            top = {
+                f"{name.split('/', 1)[0]}/" if "/" in name else name
+                for name in archive.namelist()
+                if name
+            }
+            return sorted(top)
+    except (OSError, zipfile.BadZipFile):
+        return []
+
+
+def collect_artifact_manifest(
+    repo_path: str | Path,
+    output_dir: str,
+) -> list[dict[str, object]]:
+    """Scan `output_dir` inside `repo_path` and collect sizes, SHA-256, and wheel contents."""
+    cleaned = output_dir.strip()
+    if not cleaned:
+        return []
+    root = Path(repo_path).resolve()
+    target = (root / cleaned).resolve()
+    if target == root or root not in target.parents or not target.is_dir():
+        return []
+    files = sorted((p for p in target.iterdir() if p.is_file()), key=lambda p: p.name)
+    artifacts: list[dict[str, object]] = []
+    for path in files:
+        size = path.stat().st_size
+        artifacts.append(
+            {
+                "name": path.name,
+                "path": str(path),
+                "size": size,
+                "size_human": format_size(size),
+                "sha256": sha256_file(path),
+                "wheel_entries": wheel_top_level_entries(path) if path.suffix == ".whl" else [],
+            }
+        )
+    return artifacts
+
+
+def format_artifact_manifest(artifacts: list[dict[str, object]]) -> str:
+    """Format built artifacts as a readable table with SHA-256 checksums and wheel entries."""
+    if not artifacts:
+        return "Artifact Manifest: (no files found)"
+    name_w = max(len("Filename"), *(len(str(a["name"])) for a in artifacts))
+    size_w = max(len("Size"), *(len(str(a["size_human"])) for a in artifacts))
+    lines = [
+        "Artifact Manifest:",
+        f"  {'Filename':<{name_w}}  {'Size':>{size_w}}  SHA-256",
+        f"  {'-' * name_w}  {'-' * size_w}  {'-' * 64}",
+    ]
+    for item in artifacts:
+        lines.append(
+            f"  {item['name']!s:<{name_w}}  {item['size_human']!s:>{size_w}}  {item['sha256']}"
+        )
+        entries = item.get("wheel_entries")
+        if isinstance(entries, list) and entries:
+            lines.append(f"    wheel entries: {', '.join(str(e) for e in entries)}")
+    return "\n".join(lines)
+
+
+def detect_twine_check_command(artifacts: Sequence[Mapping[str, object]]) -> list[str] | None:
+    """Build a `twine check` or `uvx twine check` command for built Python distributions."""
+    dist_paths = [
+        str(a["path"]) for a in artifacts if str(a["name"]).endswith((".whl", ".tar.gz", ".zip"))
+    ]
+    if not dist_paths:
+        return None
+    if shutil.which("twine") is not None:
+        return ["twine", "check", *dist_paths]
+    if shutil.which("uvx") is not None:
+        return ["uvx", "twine", "check", *dist_paths]
+    return None
